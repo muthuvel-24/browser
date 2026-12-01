@@ -24,6 +24,8 @@ import PermissionPrompt from './components/PermissionPrompt';
 import PrivacyDashboard from './components/PrivacyDashboard';
 import AiSidePanel from './components/AiSidePanel';
 import AiSearchPage from './components/AiSearchPage';
+import GoogleAuthNotice from './components/GoogleAuthNotice';
+import { isGoogleSignInRejectionUrl } from '../shared/auth-utils';
 
 const App: React.FC = () => {
   const {
@@ -66,6 +68,7 @@ const App: React.FC = () => {
     aiAskQuestion,
     aiExtractPoints,
     runBenchmark,
+    openExternalAuth,
   } = useIpc();
 
   const [showFindBar, setShowFindBar] = useState(false);
@@ -76,6 +79,7 @@ const App: React.FC = () => {
   const [showPrivacyDashboard, setShowPrivacyDashboard] = useState(false);
   const [currentSiteStats, setCurrentSiteStats] = useState<any>(null);
   const [searchData, setSearchData] = useState<any>(null);
+  const [dismissedAuthUrls, setDismissedAuthUrls] = useState<Set<string>>(new Set());
 
   // Find active tab
   const activeTab = tabs.find((t) => t.id === activeTabId);
@@ -86,6 +90,13 @@ const App: React.FC = () => {
 
   // Check if active tab is speeddial/newtab page
   const isSpeedDial = !activeTab || !activeTab.url || activeTab.url === 'speeddial' || activeTab.url === 'about:blank';
+
+  // Detect whether Google embedded authentication was rejected on the current tab
+  const isGoogleAuthRejected = Boolean(
+    activeTab?.url &&
+    isGoogleSignInRejectionUrl(activeTab.url) &&
+    !dismissedAuthUrls.has(activeTab.url)
+  );
 
   // Expand toolbar height when VPN modal, menu, or Settings opens, restore to 110px on close
   useEffect(() => {
@@ -100,11 +111,13 @@ const App: React.FC = () => {
         window.muthuAPI.setToolbarHeight(360);
       } else if (permissionPrompt) {
         window.muthuAPI.setToolbarHeight(260);
+      } else if (isGoogleAuthRejected) {
+        window.muthuAPI.setToolbarHeight(154);
       } else {
         window.muthuAPI.setToolbarHeight(110);
       }
     }
-  }, [showSettings, showVpnModal, showMenu, showPrivacyDashboard, permissionPrompt]);
+  }, [showSettings, showVpnModal, showMenu, showPrivacyDashboard, permissionPrompt, isGoogleAuthRejected]);
 
   // ─── Global Keyboard Shortcuts ───────────────────────────────
   useEffect(() => {
@@ -227,11 +240,29 @@ const App: React.FC = () => {
             onAiClick={() => setShowAiPanel((prev) => !prev)}
             onFindClick={() => setShowFindBar((prev) => !prev)}
             onDevToolsClick={toggleDevTools}
+            onOpenDefaultBrowser={(targetUrl) => {
+              void openExternalAuth(targetUrl);
+            }}
           />
         </div>
 
         {/* ── 3. Chrome Horizontal Bookmarks Bar ── */}
         <BookmarksBar onNavigate={navigateTo} />
+
+        {/* ── 4. Trusted Google Sign-In Assistance Notice ── */}
+        {isGoogleAuthRejected && activeTab?.url && (
+          <GoogleAuthNotice
+            url={activeTab.url}
+            onOpenInDefaultBrowser={(targetUrl) => {
+              void openExternalAuth(targetUrl);
+            }}
+            onDismiss={() => {
+              if (activeTab?.url) {
+                setDismissedAuthUrls((prev) => new Set(prev).add(activeTab.url));
+              }
+            }}
+          />
+        )}
       </div>
 
       {/* ── Interactive Permission Request Prompt ── */}

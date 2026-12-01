@@ -13,13 +13,14 @@
  * - Scroll position capture and restoration
  */
 
-import { app, WebContentsView, session, Menu, type BaseWindow } from 'electron';
+import { app, WebContentsView, session, Menu, shell, type BaseWindow } from 'electron';
 import { randomUUID } from 'node:crypto';
 import path from 'path';
 import fs from 'fs';
 import type { TabRecord, TabInfo, TabStatus, FindMatchInfo } from './types';
 import { getSpeedDialHtml } from './speeddial-html';
 import { stripTrackingParams, isAuthOrPopup } from './url-utils';
+import { googleOAuthService } from './google-oauth-service';
 import { IPC } from '../shared/ipc-channels';
 
 /** Height in pixels reserved for the toolbar UI at the top (Tab strip + Omnibox + BookmarksBar) */
@@ -32,7 +33,8 @@ const SPEED_DIAL_DATA_URL = 'data:text/html;charset=utf-8,' + encodeURIComponent
 const NEW_TAB_URL = 'speeddial';
 
 /** Chrome Desktop User-Agent */
-const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const chromeVersion = process.versions.chrome || '130.0.6723.191';
+const CHROME_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`;
 
 /**
  * Generate a unique tab ID using crypto.
@@ -266,7 +268,11 @@ export class TabManager {
 
     // Clear the in-memory private profile as soon as its last tab is closed.
     if (closingRecord?.isPrivate && !Array.from(this.tabs.values()).some((tab) => tab.isPrivate)) {
-      void session.fromPartition('muthu-incognito').clearStorageData().catch(() => {});
+      const incognitoSession = session.fromPartition('muthu-incognito');
+      void incognitoSession.clearStorageData().catch(() => {});
+      void incognitoSession.clearCache().catch(() => {});
+      void incognitoSession.clearAuthCache().catch(() => {});
+      void incognitoSession.clearHostResolverCache().catch(() => {});
     }
 
     // If we closed the active tab, switch to another
@@ -596,6 +602,22 @@ export class TabManager {
 
   // ─── Layout ─────────────────────────────────────────────────────
 
+  private toolbarHeight: number = TOOLBAR_HEIGHT;
+
+  /**
+   * Adjust the active tab bounds when toolbar height changes (e.g. infobars).
+   */
+  public setToolbarHeight(height: number): void {
+    if (this.toolbarHeight === height) return;
+    this.toolbarHeight = height;
+    if (this.activeTabId) {
+      const activeView = this.views.get(this.activeTabId);
+      if (isWebContentsAlive(activeView)) {
+        this.updateViewBounds(activeView);
+      }
+    }
+  }
+
   /**
    * Update the bounds of a single WebContentsView to fill below the toolbar.
    */
@@ -603,9 +625,9 @@ export class TabManager {
     const bounds = this.window.getContentBounds();
     view.setBounds({
       x: 0,
-      y: TOOLBAR_HEIGHT,
+      y: this.toolbarHeight,
       width: bounds.width,
-      height: bounds.height - TOOLBAR_HEIGHT,
+      height: Math.max(0, bounds.height - this.toolbarHeight),
     });
   }
 
@@ -621,7 +643,7 @@ export class TabManager {
         x: 0,
         y: 0,
         width: bounds.width,
-        height: TOOLBAR_HEIGHT,
+        height: this.toolbarHeight,
       });
     }
 
@@ -641,18 +663,6 @@ export class TabManager {
    */
   private attachWebContentsEvents(tabId: string, view: WebContentsView): void {
     const wc = view.webContents;
-
-    // Inject Chrome navigator properties & remove webdriver signal for Google Sign-In
-    wc.on('dom-ready', () => {
-      wc.executeJavaScript(`
-        try {
-          Object.defineProperty(navigator, 'webdriver', { get: () => false, configurable: true });
-          if (!window.chrome) {
-            window.chrome = { runtime: {}, loadTimes: function() {}, csi: function() {}, app: {} };
-          }
-        } catch(e) {}
-      `).catch(() => {});
-    });
 
     // Track page title changes
     wc.on('page-title-updated', (_event, title) => {
@@ -685,6 +695,12 @@ export class TabManager {
       }
     });
 
+    wc.on('did-navigate', (_event, url) => {
+      if (url.includes('accounts.google.com/v3/signin/rejected') || (url.includes('accounts.google.com') && url.includes('ServiceLogin'))) {
+        console.warn(`[Google Sign-In] Navigated to Google account authentication (${url}). Google restricts web sign-in inside embedded browser frameworks per RFC 8252.`);
+      }
+    });
+
     wc.on('did-navigate-in-page', (_event, url) => {
       const record = this.tabs.get(tabId);
       if (record) {
@@ -696,12 +712,34 @@ export class TabManager {
     // Keep full Ghostery blocking enabled at the session level while still
     // removing known tracking parameters from user-triggered navigations.
     wc.on('will-navigate', (event, url) => {
+      if (url.startsWith('muthu-action://open-default-browser')) {
+        event.preventDefault();
+        try {
+          const parsed = new URL(url);
+          const target = parsed.searchParams.get('url') || 'https://accounts.google.com';
+          void googleOAuthService.openInSystemBrowser(target);
+        } catch { /* ignore invalid action URLs */ }
+        return;
+      }
+
       const cleanedUrl = stripTrackingParams(url);
       if (cleanedUrl !== url) {
         event.preventDefault();
         void wc.loadURL(cleanedUrl).catch((error: Error) => {
           this.handleNavigationFailure(tabId, cleanedUrl, error);
         });
+      }
+    });
+
+    // Ensure final redirected URL is reflected in tab state for trusted UI notices
+    wc.on('did-finish-load', () => {
+      const record = this.tabs.get(tabId);
+      if (record) {
+        const finalUrl = wc.getURL();
+        if (finalUrl && finalUrl !== record.url && !isSpeedDialUrl(finalUrl)) {
+          record.url = finalUrl;
+          this.broadcastTabsUpdate();
+        }
       }
     });
 
@@ -817,9 +855,33 @@ export class TabManager {
     // Preserves window.opener and postMessage for OAuth / Auth popups,
     // and converts regular links into new tabs inside Muthu Browser.
     wc.setWindowOpenHandler(({ url, features }) => {
-      if (!url || url.startsWith('devtools://') || url.startsWith('data:') || url.startsWith('blob:')) {
-        return { action: 'allow' };
+      if (!url) {
+        return { action: 'deny' };
       }
+
+      if (url.startsWith('muthu-action://open-default-browser')) {
+        try {
+          const parsed = new URL(url);
+          const target = parsed.searchParams.get('url') || 'https://accounts.google.com';
+          void googleOAuthService.openInSystemBrowser(target);
+        } catch { /* ignore */ }
+        return { action: 'deny' };
+      }
+
+      // Explicit scheme allowlist for popups: only https: and http:
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(url);
+      } catch {
+        return { action: 'deny' };
+      }
+
+      if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+        return { action: 'deny' };
+      }
+
+      const isPrivate = this.tabs.get(tabId)?.isPrivate ?? false;
+      const popupPartition = isPrivate ? 'muthu-incognito' : 'persist:muthu';
 
       if (isAuthOrPopup(url, features)) {
         console.log(`[Tabs] Allowing OAuth / Auth popup window: ${url}`);
@@ -837,14 +899,14 @@ export class TabManager {
               contextIsolation: true,
               nodeIntegration: false,
               preload: path.join(__dirname, 'tab-preload.js'),
-              partition: 'persist:muthu',
+              partition: popupPartition,
             },
           },
         };
       }
 
       console.log(`[Tabs] Intercepting new-window request → new tab: ${url}`);
-      setImmediate(() => this.createTab(url));
+      setImmediate(() => this.createTab(url, isPrivate));
       return { action: 'deny' };
     });
   }

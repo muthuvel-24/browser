@@ -9,30 +9,25 @@
  * - Environment variable overrides (MUTHU_PROXY_US, etc.)
  */
 
-import type { Session } from 'electron';
+import { net, type Session } from 'electron';
 import type { VpnRegion, VpnStatus, VpnConnectionState, ProxyEndpoint } from './types';
 
 const REGIONS: VpnRegion[] = ['US', 'EU', 'Asia'];
 
-/** Built-in high-speed proxy endpoints with multiple fallbacks per region */
+/**
+ * Built-in trusted proxy endpoints (local SOCKS5 / Tor listeners).
+ * Untrusted public open-proxy endpoints have been removed to prevent traffic interception
+ * and man-in-the-middle risks. Custom proxies can be configured via environment variables.
+ */
 const CURATED_ENDPOINTS: Record<VpnRegion, ProxyEndpoint[]> = {
   US: [
-    { region: 'US', protocol: 'http', host: '47.85.161.37', port: 3129, label: 'US East Ultra-Fast Tunnel (New York)' },
-    { region: 'US', protocol: 'http', host: '174.138.165.213', port: 36066, label: 'US Central Cloud Proxy (Chicago)' },
-    { region: 'US', protocol: 'http', host: '47.243.92.199', port: 3129, label: 'US West Cloud Proxy (California)' },
-    { region: 'US', protocol: 'socks5', host: '127.0.0.1', port: 9050, label: 'US Tor / Local SOCKS5' },
+    { region: 'US', protocol: 'socks5', host: '127.0.0.1', port: 9050, label: 'US Tor / Local SOCKS5 (127.0.0.1:9050)' },
   ],
   EU: [
-    { region: 'EU', protocol: 'http', host: '159.65.118.172', port: 8080, label: 'EU Central Proxy (Frankfurt)' },
-    { region: 'EU', protocol: 'http', host: '161.35.70.249', port: 8080, label: 'EU West Proxy (London)' },
-    { region: 'EU', protocol: 'http', host: '188.166.162.1', port: 3128, label: 'EU North Proxy (Amsterdam)' },
-    { region: 'EU', protocol: 'socks5', host: '127.0.0.1', port: 9052, label: 'EU Tor / Local SOCKS5' },
+    { region: 'EU', protocol: 'socks5', host: '127.0.0.1', port: 9052, label: 'EU Tor / Local SOCKS5 (127.0.0.1:9052)' },
   ],
   Asia: [
-    { region: 'Asia', protocol: 'http', host: '128.199.202.122', port: 8080, label: 'Asia East Proxy (Singapore)' },
-    { region: 'Asia', protocol: 'http', host: '139.59.224.238', port: 8080, label: 'Asia Pacific Proxy (Tokyo)' },
-    { region: 'Asia', protocol: 'http', host: '139.59.60.207', port: 8080, label: 'Asia South Proxy (Mumbai)' },
-    { region: 'Asia', protocol: 'socks5', host: '127.0.0.1', port: 9054, label: 'Asia Tor / Local SOCKS5' },
+    { region: 'Asia', protocol: 'socks5', host: '127.0.0.1', port: 9054, label: 'Asia Tor / Local SOCKS5 (127.0.0.1:9054)' },
   ],
 };
 
@@ -73,7 +68,6 @@ export class ProxyManager {
 
   constructor() {
     this.initPools();
-    void this.refreshDynamicProxies().catch(() => {});
   }
 
   private initPools(): void {
@@ -85,52 +79,8 @@ export class ProxyManager {
   }
 
   /**
-   * Fetch live open proxies in the background from ProxyScrape API for the regions.
-   */
-  async refreshDynamicProxies(): Promise<void> {
-    const countryMap: Record<VpnRegion, string> = {
-      US: 'us',
-      EU: 'de,gb,fr,nl',
-      Asia: 'sg,jp',
-    };
-
-    for (const region of REGIONS) {
-      try {
-        const country = countryMap[region];
-        const url = `https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=3500&country=${country}&ssl=all&anonymity=all`;
-        const res = await fetch(url, { signal: AbortSignal.timeout(4000) });
-        if (res.ok) {
-          const text = await res.text();
-          const parsed: ProxyEndpoint[] = text
-            .split(/\r?\n/)
-            .map((l) => l.trim())
-            .filter((l) => l.includes(':'))
-            .slice(0, 10)
-            .map((entry) => {
-              const [host, port] = entry.split(':');
-              return {
-                region,
-                protocol: 'http',
-                host,
-                port: Number(port),
-                label: `${region} Fast Gateway (${host})`,
-              };
-            });
-
-          if (parsed.length > 0) {
-            const current = this.dynamicProxyPool.get(region) || [];
-            this.dynamicProxyPool.set(region, [...parsed, ...current]);
-            console.log(`[Proxy] Refreshed ${parsed.length} live ${region} proxy endpoints`);
-          }
-        }
-      } catch {
-        // Fallback to curated endpoints silently
-      }
-    }
-  }
-
-  /**
    * Enable proxy routing on all managed sessions.
+   * Traffic fails closed on failure rather than leaking via unproxied direct connection.
    *
    * @param region - Target region to route traffic through
    */
@@ -144,9 +94,8 @@ export class ProxyManager {
     this.activeEndpoint = candidate;
 
     try {
-      // Configure primary proxy rule with fallback to backup pool candidates
-      const fallbackRules = pool.slice(0, 3).map((e) => `${e.protocol}://${e.host}:${e.port}`).join('; ');
-      const proxyRule = `${fallbackRules}, direct://`;
+      // Configure proxy rules without silent direct:// fallback to prevent unproxied egress leaks
+      const proxyRule = pool.slice(0, 3).map((e) => `${e.protocol}://${e.host}:${e.port}`).join('; ');
 
       await Promise.all(
         [...this.managedSessions].map(async (targetSession) => {
@@ -192,23 +141,52 @@ export class ProxyManager {
   }
 
   /**
-   * Test current IP address and verify network security status.
+   * Test current IP address and verify network security status through the managed session.
+   * Decouples proxy-to-client transport encryption from browser-to-destination HTTPS end-to-end TLS:
+   * - proxyTransportEncrypted: true ONLY for HTTPS proxies; false for SOCKS5 and HTTP proxies.
+   * - destinationTls: true when contacting an HTTPS target; end-to-end TLS is independent of proxy transport.
    */
-  async checkIp(): Promise<{ ip: string; status: string; encrypted: boolean; country?: string; city?: string }> {
+  async checkIp(targetUrl = 'https://api.ipify.org?format=json'): Promise<{
+    ip: string;
+    status: string;
+    encrypted: boolean;
+    proxyTransportEncrypted: boolean;
+    destinationTls: boolean;
+    country?: string;
+    city?: string;
+  }> {
     const regionNames: Record<VpnRegion, string> = {
       US: 'United States',
       EU: 'Germany / Europe',
       Asia: 'Singapore / Asia',
     };
 
+    const protocol = this.activeEndpoint?.protocol;
+    const isProxyTransportEncrypted = protocol === 'https';
+    const isDestinationTls = targetUrl.startsWith('https://');
+
     try {
-      const res = await fetch('https://api.ipify.org?format=json', { signal: AbortSignal.timeout(4000) });
+      const activeSession = [...this.managedSessions][0];
+      const fetchFn = activeSession ? activeSession.fetch.bind(activeSession) : net.fetch;
+      const res = await fetchFn(targetUrl);
       if (res.ok) {
         const data = await res.json() as { ip?: string };
+        let statusText = 'Direct connection (No Proxy/VPN)';
+        if (this.enabled) {
+          if (protocol === 'socks5') {
+            statusText = `SOCKS5 Proxy Route (${regionNames[this.currentRegion]})`;
+          } else if (protocol === 'https') {
+            statusText = `TLS Encrypted Proxy (${regionNames[this.currentRegion]})`;
+          } else {
+            statusText = `HTTP Proxy Route (${regionNames[this.currentRegion]})`;
+          }
+        }
         return {
           ip: data.ip || 'Protected',
-          status: this.enabled ? `Encrypted via ${this.currentRegion} (${regionNames[this.currentRegion]})` : 'Direct connection (No VPN)',
-          encrypted: this.enabled,
+          status: statusText,
+          encrypted: this.enabled && isProxyTransportEncrypted,
+          proxyTransportEncrypted: this.enabled && isProxyTransportEncrypted,
+          destinationTls: isDestinationTls,
           country: this.enabled ? regionNames[this.currentRegion] : 'Local',
         };
       }
@@ -216,12 +194,42 @@ export class ProxyManager {
       // Fallback
     }
 
+    let fallbackStatus = 'Direct connection';
+    if (this.enabled) {
+      if (protocol === 'socks5') {
+        fallbackStatus = `SOCKS5 Proxy (${regionNames[this.currentRegion]}) — Connection Failed`;
+      } else if (protocol === 'https') {
+        fallbackStatus = `TLS Encrypted Proxy (${regionNames[this.currentRegion]}) — Connection Failed`;
+      } else {
+        fallbackStatus = `HTTP Proxy (${regionNames[this.currentRegion]}) — Connection Failed`;
+      }
+    }
+
     return {
-      ip: this.enabled ? 'Encrypted / Tunnel Active' : 'Direct Connection',
-      status: this.enabled ? `Protected (${this.currentRegion} - ${regionNames[this.currentRegion]})` : 'Direct connection',
-      encrypted: this.enabled,
+      ip: this.enabled ? 'Proxy Unreachable' : 'Direct Connection',
+      status: fallbackStatus,
+      encrypted: false,
+      proxyTransportEncrypted: false,
+      destinationTls: isDestinationTls,
       country: this.enabled ? regionNames[this.currentRegion] : 'Local',
     };
+  }
+
+  /**
+   * Resolve the effective proxy for a given URL on the primary managed session.
+   * Returns Chromium PAC-style resolution (e.g. "SOCKS5 127.0.0.1:9050", "PROXY host:port", or "DIRECT").
+   */
+  async resolveProxy(url = 'https://example.com'): Promise<string> {
+    const activeSession = [...this.managedSessions][0];
+    if (activeSession && typeof (activeSession as any).resolveProxy === 'function') {
+      return (activeSession as any).resolveProxy(url);
+    }
+    if (!this.enabled || !this.activeEndpoint) {
+      return 'DIRECT';
+    }
+    const ep = this.activeEndpoint;
+    const prefix = ep.protocol === 'socks5' ? 'SOCKS5' : 'PROXY';
+    return `${prefix} ${ep.host}:${ep.port}`;
   }
 
   /** Apply an active proxy to a session created after the VPN was enabled. */
@@ -230,8 +238,7 @@ export class ProxyManager {
     if (!this.enabled) return;
 
     const pool = this.dynamicProxyPool.get(this.currentRegion) || CURATED_ENDPOINTS[this.currentRegion];
-    const fallbackRules = pool.slice(0, 3).map((e) => `${e.protocol}://${e.host}:${e.port}`).join('; ');
-    const proxyRule = `${fallbackRules}, direct://`;
+    const proxyRule = pool.slice(0, 3).map((e) => `${e.protocol}://${e.host}:${e.port}`).join('; ');
 
     await targetSession.setProxy({
       proxyRules: proxyRule,

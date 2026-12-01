@@ -62,7 +62,8 @@ html, body, #root {
   display: flex;
   flex-direction: column;
   width: 100%;
-  height: 110px; /* Fixed Chrome Frame Height for TabStrip + Toolbar + Bookmarks */
+  height: auto;
+  min-height: 110px;
   background: var(--chrome-frame);
   overflow: hidden;
   border-bottom: 1px solid rgba(0, 0, 0, 0.3);

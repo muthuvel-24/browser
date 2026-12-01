@@ -90,6 +90,10 @@ export const IPC = {
 
   // ─── Browser Actions ──────────────────────────────────────────
   CLEAR_BROWSING_DATA:   'browser:clear-data',
+
+  // ─── Authentication & Identity ─────────────────────────────────
+  AUTH_GOOGLE_SIGNIN:    'auth:google-signin',
+  AUTH_OPEN_EXTERNAL:    'auth:open-external',
 } as const;
 
 /** Type-safe channel name type */

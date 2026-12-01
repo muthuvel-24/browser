@@ -37,6 +37,9 @@ public class HybridSearchService {
             String content = (String) r[4];
             String domain = (String) r[5];
             double bm25Rank = r[7] != null ? ((Number) r[7]).doubleValue() : 0.0;
+            if (bm25Rank <= 0.0) {
+                continue;
+            }
 
             double normalizedScore = Math.min(1.0, bm25Rank * 2.0);
             sources.add(new SearchResponseDto.SourceDto(id, title, url, domain, snippet, normalizedScore));

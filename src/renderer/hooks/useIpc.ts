@@ -152,6 +152,7 @@ export function useIpc(): IpcState & {
   aiAskQuestion: (question: string, content: string) => Promise<string>;
   aiExtractPoints: (content: string) => Promise<string>;
   runBenchmark: () => Promise<any>;
+  openExternalAuth: (url: string) => Promise<boolean>;
 } {
   const [tabs, setTabs] = useState<TabInfo[]>(DEFAULT_INITIAL_TABS);
   const [activeTabId, setActiveTabId] = useState<string | null>('tab-google');
@@ -536,6 +537,15 @@ export function useIpc(): IpcState & {
     return api?.runBenchmark?.();
   }, []);
 
+  const openExternalAuth = useCallback(async (url: string): Promise<boolean> => {
+    const api = getApi();
+    if (api?.openExternalAuth) {
+      return api.openExternalAuth(url);
+    }
+    window.open(url, '_blank');
+    return true;
+  }, []);
+
   return {
     tabs,
     activeTabId,
@@ -580,5 +590,6 @@ export function useIpc(): IpcState & {
     aiAskQuestion,
     aiExtractPoints,
     runBenchmark,
+    openExternalAuth,
   };
 }

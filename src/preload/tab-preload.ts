@@ -1,200 +1,12 @@
 /**
  * Muthu Browser — Tab Content Preload Script
  *
- * Runs inside every web page and sub-frame BEFORE any page scripts execute.
+ * Runs inside web page frames in an isolated context.
  * Responsibilities:
- * 1. Google Sign-In & Bot Detection Bypass (spoof navigator.webdriver, window.chrome, navigator.plugins)
- * 2. Ultra-Fast YouTube Ad Blocker & Ad Skipper (DOM cleaner, instant video ad skipper, anti-adblock modal closer)
+ * - Content-level ad blocking, styling, and video player enhancements
  */
 
-import { webFrame } from 'electron';
-
-// ─── 1. Google Sign-In & Browser Environment Spoofing ────────────
-const INJECTION_SCRIPT = `
-(() => {
-  try {
-    // 1. Remove automation / webdriver flag
-    try {
-      delete Object.getPrototypeOf(navigator).webdriver;
-    } catch (e) {}
-    try {
-      Object.defineProperty(navigator, 'webdriver', {
-        get: () => undefined,
-        set: () => {},
-        configurable: true,
-        enumerable: true
-      });
-    } catch (e) {}
-
-    // 2. Provide realistic Chrome runtime object
-    try {
-      if (!window.chrome) {
-        window.chrome = {};
-      }
-      window.chrome.app = {
-        isInstalled: false,
-        InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' },
-        RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' },
-        getDetails: function() {},
-        getIsInstalled: function() { return false; },
-        installState: function() { return 'not_installed'; },
-        runningState: function() { return 'cannot_run'; }
-      };
-      window.chrome.csi = function() {
-        return { startE: Date.now(), onloadT: Date.now() + 500, pageT: 500, tran: 15 };
-      };
-      window.chrome.loadTimes = function() {
-        var now = Date.now() / 1000;
-        return {
-          requestTime: now,
-          startLoadTime: now,
-          commitLoadTime: now + 0.05,
-          finishDocumentLoadTime: now + 0.2,
-          finishLoadTime: now + 0.4,
-          firstPaintTime: now + 0.15,
-          firstPaintAfterLoadTime: 0,
-          navigationType: 'Other',
-          wasFetchedViaSpdy: true,
-          wasNpnNegotiated: true,
-          npnNegotiatedProtocol: 'h2',
-          wasAlternateProtocolAvailable: false,
-          connectionInfo: 'h2'
-        };
-      };
-      window.chrome.runtime = {
-        OnInstalledReason: { CHROME_UPDATE: 'chrome_update', INSTALL: 'install', SHARED_MODULE_UPDATE: 'shared_module_update', UPDATE: 'update' },
-        OnRestartRequiredReason: { APP_UPDATE: 'app_update', OS_UPDATE: 'os_update', PERIODIC: 'periodic' },
-        PlatformArch: { ARM: 'arm', ARM64: 'arm64', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },
-        PlatformNaclArch: { ARM: 'arm', MIPS: 'mips', MIPS64: 'mips64', X86_32: 'x86-32', X86_64: 'x86-64' },
-        PlatformOs: { ANDROID: 'android', CROS: 'cros', LINUX: 'linux', MAC: 'mac', OPENBSD: 'openbsd', WIN: 'win' },
-        RequestUpdateCheckStatus: { NO_UPDATE: 'no_update', THROTTLED: 'throttled', UPDATE_AVAILABLE: 'update_available' },
-        connect: function() { return { disconnect: function() {}, onDisconnect: { addListener: function() {} }, onMessage: { addListener: function() {} }, postMessage: function() {} }; },
-        sendMessage: function() {}
-      };
-    } catch (e) {}
-
-    // 3. Mock Standard Desktop Chrome Plugins
-    try {
-      var fakePlugins = [
-        { name: 'PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
-        { name: 'Chrome PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
-        { name: 'Chromium PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
-        { name: 'Microsoft Edge PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
-        { name: 'WebKit built-in PDF', filename: 'internal-pdf-viewer', description: 'Portable Document Format' }
-      ];
-      Object.defineProperty(navigator, 'plugins', {
-        get: () => fakePlugins,
-        configurable: true,
-        enumerable: true
-      });
-    } catch (e) {}
-
-    // 4. Mock Standard Languages
-    try {
-      Object.defineProperty(navigator, 'languages', {
-        get: () => ['en-US', 'en'],
-        configurable: true,
-        enumerable: true
-      });
-    } catch (e) {}
-
-    // 5. Anti-Fingerprinting Protections
-    try {
-      // Normalize hardwareConcurrency to common standard
-      Object.defineProperty(navigator, 'hardwareConcurrency', {
-        get: function() { return 4; },
-        configurable: true,
-      });
-
-      // Mask Battery API
-      if ('getBattery' in navigator) {
-        try {
-          navigator.getBattery = function() {
-            return Promise.reject(new Error('Battery API disabled'));
-          };
-        } catch (e) {}
-      }
-
-      // WebGL Fingerprint Protection
-      if (typeof WebGLRenderingContext !== 'undefined' && WebGLRenderingContext.prototype.getParameter) {
-        var getParameter = WebGLRenderingContext.prototype.getParameter;
-        WebGLRenderingContext.prototype.getParameter = function(parameter) {
-          if (parameter === 37445) return 'Google Inc. (Intel)';
-          if (parameter === 37446) return 'ANGLE (Intel, Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0, D3D11)';
-          return getParameter.apply(this, [parameter]);
-        };
-      }
-      if (typeof WebGL2RenderingContext !== 'undefined' && WebGL2RenderingContext.prototype.getParameter) {
-        var getParameter2 = WebGL2RenderingContext.prototype.getParameter;
-        WebGL2RenderingContext.prototype.getParameter = function(parameter) {
-          if (parameter === 37445) return 'Google Inc. (Intel)';
-          if (parameter === 37446) return 'ANGLE (Intel, Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0, D3D11)';
-          return getParameter2.apply(this, [parameter]);
-        };
-      }
-
-      // Geolocation & Real-Location Spoofing (Shields against "where i am now" / Wi-Fi triangulation)
-      if (navigator.geolocation) {
-        var spoofLat = 40.7128;
-        var spoofLng = -74.0060;
-
-        navigator.geolocation.getCurrentPosition = function(successCallback, errorCallback, options) {
-          if (typeof successCallback === 'function') {
-            var position = {
-              coords: {
-                latitude: spoofLat + (Math.random() * 0.002 - 0.001),
-                longitude: spoofLng + (Math.random() * 0.002 - 0.001),
-                altitude: null,
-                accuracy: 20,
-                altitudeAccuracy: null,
-                heading: null,
-                speed: null
-              },
-              timestamp: Date.now()
-            };
-            setTimeout(function() { successCallback(position); }, 10);
-          }
-        };
-
-        navigator.geolocation.watchPosition = function(successCallback, errorCallback, options) {
-          navigator.geolocation.getCurrentPosition(successCallback, errorCallback, options);
-          return Math.floor(Math.random() * 100000);
-        };
-
-        navigator.geolocation.clearWatch = function() {};
-      }
-    } catch (e) {}
-
-    // 6. Clean YouTube Player Ads from window.ytInitialPlayerResponse
-    if (location.hostname.includes('youtube.com')) {
-      var originalDefineProperty = Object.defineProperty;
-      var cleanYtResponse = function(obj) {
-        if (!obj || typeof obj !== 'object') return obj;
-        if (obj.adPlacements) obj.adPlacements = [];
-        if (obj.playerAds) obj.playerAds = [];
-        if (obj.adSlots) obj.adSlots = [];
-        return obj;
-      };
-
-      try {
-        var ytResponseValue = undefined;
-        Object.defineProperty(window, 'ytInitialPlayerResponse', {
-          get: function() { return ytResponseValue; },
-          set: function(val) { ytResponseValue = cleanYtResponse(val); },
-          configurable: true
-        });
-      } catch (e) {}
-    }
-  } catch (err) {}
-})();
-`;
-
-// Inject into Main World context before website scripts execute
-try {
-  webFrame.executeJavaScript(INJECTION_SCRIPT);
-} catch (e) {}
-
-// ─── 2. YouTube Ad-Shield & Instant Video Ad Skipper ─────────────
+// ─── YouTube Ad-Shield & Instant Video Ad Skipper ─────────────
 if (window.location.hostname.includes('youtube.com')) {
   // Inject CSS to hide all ad elements, banners, and overlays
   const YOUTUBE_AD_CSS = `
@@ -324,6 +136,81 @@ if (window.location.hostname.includes('youtube.com')) {
       if (document.body) {
         observer.observe(document.body, { childList: true, subtree: true });
       }
+    });
+  }
+}
+
+// ─── Google Sign-In Embedded Rejection Assistance (RFC 8252) ───
+// Injects a Trusted-Types-safe assistive handoff banner when Google rejects embedded sign-in
+if (window.location.hostname.includes('accounts.google.com')) {
+  const showHandoffBanner = () => {
+    try {
+      if (document.getElementById('muthu-google-signin-helper')) return;
+
+      const isRejected =
+        window.location.pathname.includes('/rejected') ||
+        window.location.href.includes('rejected') ||
+        document.title.toLowerCase().includes("couldn't sign you in") ||
+        (document.body && document.body.innerText && (
+          document.body.innerText.includes("Couldn't sign you in") ||
+          document.body.innerText.includes("may not be secure")
+        ));
+
+      if (!isRejected) return;
+
+      // Construct using pure DOM methods to strictly adhere to W3C Trusted Types
+      const banner = document.createElement('div');
+      banner.id = 'muthu-google-signin-helper';
+      banner.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#1a73e8;color:#ffffff;padding:12px 20px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:13.5px;display:flex;align-items:center;justify-content:space-between;box-shadow:0 3px 12px rgba(0,0,0,0.35);';
+
+      const textWrapper = document.createElement('div');
+      textWrapper.style.cssText = 'display:flex;align-items:center;gap:10px;font-weight:500;';
+      const text = document.createElement('span');
+      text.textContent = 'Google Sign-In Protected: Google restricts web authentication inside embedded applications (RFC 8252).';
+      textWrapper.appendChild(text);
+
+      const btnWrapper = document.createElement('div');
+      btnWrapper.style.cssText = 'display:flex;align-items:center;gap:10px;';
+
+      const btn = document.createElement('a');
+      btn.textContent = 'Open in Default Browser';
+      btn.href = 'muthu-action://open-default-browser?url=' + encodeURIComponent(window.location.href);
+      btn.style.cssText = 'background:#ffffff;color:#1a73e8;font-weight:600;padding:6px 14px;border-radius:4px;text-decoration:none;cursor:pointer;display:inline-block;box-shadow:0 1px 3px rgba(0,0,0,0.2);';
+
+      const closeBtn = document.createElement('button');
+      closeBtn.textContent = '×';
+      closeBtn.style.cssText = 'background:transparent;border:none;color:#ffffff;font-size:20px;cursor:pointer;line-height:1;padding:0 6px;';
+      closeBtn.onclick = () => banner.remove();
+
+      btnWrapper.appendChild(btn);
+      btnWrapper.appendChild(closeBtn);
+
+      banner.appendChild(textWrapper);
+      banner.appendChild(btnWrapper);
+
+      const container = document.body || document.documentElement;
+      if (container) {
+        container.prepend(banner);
+      }
+    } catch { /* ignore DOM errors */ }
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', showHandoffBanner);
+  } else {
+    showHandoffBanner();
+  }
+  window.addEventListener('load', showHandoffBanner);
+
+  // Observe DOM changes in case Google renders the rejection card dynamically
+  const googleObserver = new MutationObserver(() => {
+    showHandoffBanner();
+  });
+  if (document.body) {
+    googleObserver.observe(document.body, { childList: true, subtree: true });
+  } else {
+    document.addEventListener('DOMContentLoaded', () => {
+      if (document.body) googleObserver.observe(document.body, { childList: true, subtree: true });
     });
   }
 }

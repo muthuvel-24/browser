@@ -23,7 +23,8 @@ import type { PrivacyEngine } from './privacy-engine';
 import type { AdBlockEngine } from './adblock-engine';
 import type { SettingsStore } from './settings-store';
 
-const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const chromeVersion = process.versions.chrome || '130.0.6723.191';
+const CHROME_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`;
 
 export class NetworkCoordinator {
   private managedSessions = new WeakSet<Session>();
@@ -145,13 +146,14 @@ export class NetworkCoordinator {
         const requestHeaders = { ...(details.requestHeaders ?? {}) };
 
         // Set realistic Chrome Desktop User-Agent & Client Hints
+        const majorVersion = (chromeVersion || '130').split('.')[0];
         requestHeaders['User-Agent'] = CHROME_UA;
-        requestHeaders['sec-ch-ua'] = '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"';
+        requestHeaders['sec-ch-ua'] = `"Chromium";v="${majorVersion}", "Not_A Brand";v="24"`;
         requestHeaders['sec-ch-ua-mobile'] = '?0';
         requestHeaders['sec-ch-ua-platform'] = '"Windows"';
         requestHeaders['sec-ch-ua-arch'] = '"x86"';
         requestHeaders['sec-ch-ua-bitness'] = '"64"';
-        requestHeaders['sec-ch-ua-full-version-list'] = '"Google Chrome";v="131.0.6778.205", "Chromium";v="131.0.6778.205", "Not_A Brand";v="24.0.0.0"';
+        requestHeaders['sec-ch-ua-full-version-list'] = `"Chromium";v="${chromeVersion}", "Not_A Brand";v="24.0.0.0"`;
 
         if (this.settingsStore?.get('doNotTrack')) {
           requestHeaders['DNT'] = '1';

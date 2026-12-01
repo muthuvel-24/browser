@@ -8,6 +8,8 @@
  * 4. Toolbar bounds and sizing constraints
  */
 
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DEFAULT_SETTINGS, type BrowserSettings } from './settings-types';
 
 export interface IpcFrameLike {
@@ -57,12 +59,19 @@ export function isAuthorizedIpcSender(
       return false;
     }
   } else {
-    // In production, must be local file:// protocol targeting the renderer bundle
+    // In production, must be local file:// protocol strictly targeting the renderer bundle
     if (!frameUrl.startsWith('file://')) return false;
-    const lower = frameUrl.toLowerCase();
-    if (!lower.includes('index.html')) return false;
-    if (expectedProdName && !lower.includes(expectedProdName.toLowerCase())) return false;
-    return true;
+    try {
+      const cleanUrl = frameUrl.split('?')[0].split('#')[0];
+      const filePath = path.normalize(fileURLToPath(cleanUrl)).toLowerCase();
+      const segments = filePath.split(/[/\\]/);
+      const fileName = segments[segments.length - 1];
+      const parentDir = segments.length >= 2 ? segments[segments.length - 2] : '';
+      const expectedDir = expectedProdName ? expectedProdName.toLowerCase() : 'main_window';
+      return fileName === 'index.html' && parentDir === expectedDir;
+    } catch {
+      return false;
+    }
   }
 }
 

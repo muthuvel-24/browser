@@ -3,20 +3,22 @@ import { VitePlugin } from '@electron-forge/plugin-vite';
 
 const config: ForgeConfig = {
   packagerConfig: {
-    name: 'Muthu',
-    executableName: 'muthu',
+    name: 'Muthu Browser',
+    executableName: 'Muthu Browser',
     asar: true,
   },
   makers: [
     {
       name: '@electron-forge/maker-squirrel',
       config: {
-        name: 'Muthu',
+        name: 'MuthuBrowser',
+        authors: 'Muthu Browser Team',
+        description: 'Muthu Browser — Privacy-First Native Web Browser',
       },
     },
     {
       name: '@electron-forge/maker-zip',
-      platforms: ['darwin'],
+      platforms: ['win32', 'darwin'],
     },
     {
       name: '@electron-forge/maker-deb',

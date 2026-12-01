@@ -13,14 +13,18 @@ import java.util.Map;
 
 @RestController
 @RequestMapping("/api/v1")
-@CrossOrigin(origins = {"http://localhost:3000", "http://127.0.0.1:3000", "http://localhost:5173", "http://127.0.0.1:5173"})
+@CrossOrigin(origins = {
+        "http://localhost:3000", "http://127.0.0.1:3000",
+        "http://localhost:5173", "http://127.0.0.1:5173",
+        "http://localhost:5174", "http://127.0.0.1:5174"
+})
 public class SearchController {
 
     private final HybridSearchService searchService;
     private final PoliteCrawlerService crawlerService;
     private final SafeUrlValidator safeUrlValidator;
 
-    @Value("${crawler.api.secret-key:muthu-local-secret-crawler-key}")
+    @Value("${crawler.api.secret-key:muthu-dev-crawler-key-only}")
     private String crawlerSecretKey;
 
     public SearchController(HybridSearchService searchService,
@@ -33,7 +37,19 @@ public class SearchController {
 
     @GetMapping("/search")
     public ResponseEntity<SearchResponseDto> search(@RequestParam("q") String query) {
-        SearchResponseDto result = searchService.search(query);
+        if (query == null || query.isBlank()) {
+            return ResponseEntity.ok(new SearchResponseDto(
+                    "",
+                    new SearchResponseDto.AiAnswerDto("Please provide a search query.", java.util.List.of(), false),
+                    java.util.List.of(),
+                    java.util.List.of(),
+                    java.util.List.of()
+            ));
+        }
+
+        // Bounded input length protection against DoS
+        String sanitizedQuery = query.length() > 500 ? query.substring(0, 500).trim() : query.trim();
+        SearchResponseDto result = searchService.search(sanitizedQuery);
         return ResponseEntity.ok(result);
     }
 
@@ -54,12 +70,12 @@ public class SearchController {
                     .body(Map.of("status", "rejected", "message", "Depth must be between 0 and 3"));
         }
 
-        // Validate URL upfront against SSRF
+        // Validate URL upfront against SSRF without leaking internal error/network details
         try {
             safeUrlValidator.validateAndResolve(url);
         } catch (SecurityException e) {
             return ResponseEntity.badRequest()
-                    .body(Map.of("status", "rejected", "message", "SSRF validation failed: " + e.getMessage()));
+                    .body(Map.of("status", "rejected", "message", "SSRF validation failed: Destination host or IP address is restricted"));
         }
 
         if (!crawlerService.isAllowedByRobots(url)) {
@@ -76,7 +92,8 @@ public class SearchController {
         return ResponseEntity.ok(Map.of(
                 "status", "UP",
                 "service", "Muthu Search Backend",
-                "pgvector", "ready",
+                "searchMode", "keyword_fulltext",
+                "pgvector", "schema_ready_unindexed",
                 "crawler", "polite",
                 "ssrf-protection", "active"
         ));

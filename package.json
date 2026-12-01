@@ -1,6 +1,6 @@
 {
   "name": "muthu-browser",
-  "productName": "Muthu",
+  "productName": "Muthu Browser",
   "version": "1.0.0",
   "description": "Muthu — A privacy-first web browser with built-in ad/tracker blocking, VPN proxy, and intelligent memory optimization.",
   "main": ".vite/build/main.js",
@@ -9,7 +9,8 @@
     "package": "electron-forge package",
     "make": "electron-forge make",
     "lint": "tsc --noEmit",
-    "test": "tsx src/main/security-verification.test.ts"
+    "test": "tsx src/main/security-verification.test.ts",
+    "test:electron": "electron src/main/electron-proxy-live.test.cjs"
   },
   "dependencies": {
     "react": "^18.3.1",

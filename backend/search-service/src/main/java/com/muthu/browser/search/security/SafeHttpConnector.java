@@ -16,6 +16,11 @@ import java.util.List;
 @Component
 public class SafeHttpConnector {
 
+    static {
+        // Allow setting the HTTP Host header explicitly when connecting directly to pinned IP addresses
+        System.setProperty("sun.net.http.allowRestrictedHeaders", "true");
+    }
+
     private final SafeUrlValidator validator;
 
     public SafeHttpConnector(SafeUrlValidator validator) {
@@ -49,9 +54,23 @@ public class SafeHttpConnector {
             if (target.getUri().getRawQuery() != null) {
                 pathAndQuery += "?" + target.getUri().getRawQuery();
             }
-            URL ipUrl = new URL("http", target.getAddress().getHostAddress(), effectivePort, pathAndQuery);
+
+            String ipHost = target.getAddress().getHostAddress();
+            if (target.getAddress() instanceof Inet6Address && !ipHost.startsWith("[")) {
+                ipHost = "[" + ipHost + "]";
+            }
+
+            URL ipUrl = new URL("http", ipHost, effectivePort, pathAndQuery);
             conn = (HttpURLConnection) ipUrl.openConnection();
-            String hostHeader = target.getOriginalHost() + (target.getPort() != -1 && target.getPort() != 80 ? ":" + target.getPort() : "");
+
+            String originalHost = target.getOriginalHost();
+            if (originalHost.contains("\r") || originalHost.contains("\n") || originalHost.contains(" ")) {
+                throw new SecurityException("Invalid character in originalHost header: " + originalHost);
+            }
+            if (originalHost.contains(":") && !originalHost.startsWith("[")) {
+                originalHost = "[" + originalHost + "]";
+            }
+            String hostHeader = originalHost + (target.getPort() != -1 && target.getPort() != 80 ? ":" + target.getPort() : "");
             conn.setRequestProperty("Host", hostHeader);
         }
 
@@ -68,7 +87,7 @@ public class SafeHttpConnector {
      * Custom SSLSocketFactory that connects TCP sockets directly to a pre-validated IP address,
      * while preserving TLS SNI and certificate hostname verification.
      */
-    private static class PinnedSSLSocketFactory extends SSLSocketFactory {
+    static class PinnedSSLSocketFactory extends SSLSocketFactory {
         private final SSLSocketFactory delegate;
         private final InetAddress pinnedAddress;
         private final String originalHost;
@@ -77,6 +96,14 @@ public class SafeHttpConnector {
             this.pinnedAddress = pinnedAddress;
             this.originalHost = originalHost;
             this.delegate = (SSLSocketFactory) SSLSocketFactory.getDefault();
+        }
+
+        public InetAddress getPinnedAddress() {
+            return pinnedAddress;
+        }
+
+        public String getOriginalHost() {
+            return originalHost;
         }
 
         @Override

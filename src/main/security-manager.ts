@@ -123,21 +123,42 @@ export function getDisplayDomain(domain: string): string {
 
 // ─── Navigation Security ────────────────────────────────────────
 
-/** Schemes that should never be loaded in main frames */
-const BLOCKED_MAIN_FRAME_SCHEMES = new Set([
-  'javascript:', 'vbscript:', 'file:',
-]);
+/** Allowed schemes for web browsing navigation */
+const ALLOWED_NAVIGATION_SCHEMES = new Set(['https:', 'http:']);
 
 /**
  * Check if a URL is safe for main frame navigation.
+ * Uses an explicit scheme allowlist (https:, http:, about:blank).
+ * Rejects javascript:, data:, blob:, file:, vbscript:, and untrusted custom schemes.
  */
 export function isSafeNavigation(url: string): boolean {
-  if (!url) return false;
-  const lower = url.trim().toLowerCase();
-  for (const scheme of BLOCKED_MAIN_FRAME_SCHEMES) {
-    if (lower.startsWith(scheme)) return false;
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (trimmed === 'about:blank') return true;
+
+  try {
+    const parsed = new URL(trimmed);
+    return ALLOWED_NAVIGATION_SCHEMES.has(parsed.protocol);
+  } catch {
+    return false;
   }
-  return true;
+}
+
+/** Allowed schemes when handing URLs to external OS applications */
+const SAFE_EXTERNAL_SCHEMES = new Set(['mailto:', 'tel:']);
+
+/**
+ * Validate that an external URL target uses a safe scheme (mailto:, tel:),
+ * preventing command execution or arbitrary protocol hijacking via shell.openExternal.
+ */
+export function isSafeExternalProtocol(url: string): boolean {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const parsed = new URL(url.trim());
+    return SAFE_EXTERNAL_SCHEMES.has(parsed.protocol);
+  } catch {
+    return false;
+  }
 }
 
 /**

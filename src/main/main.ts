@@ -25,6 +25,7 @@ import { SearchClient } from './search-client';
 import { AiClient } from './ai-client';
 import { BenchmarkSuite } from './benchmark';
 import { NetworkCoordinator } from './network-coordinator';
+import { GoogleOAuthService } from './google-oauth-service';
 import { normalizeUrl, isAuthOrPopup } from './url-utils';
 import { IPC } from '../shared/ipc-channels';
 import type { VpnRegion } from './types';
@@ -34,6 +35,7 @@ import {
   sanitizeFilename,
   isDangerousExtension,
   isSafeNavigation,
+  isSafeExternalProtocol,
 } from './security-manager';
 import {
   isAuthorizedIpcSender,
@@ -49,8 +51,6 @@ app.commandLine.appendSwitch('gpu-rasterization-msaa-sample-count', '0');
 app.commandLine.appendSwitch('renderer-process-limit', '8');
 // Disable QUIC protocol (HTTP/3 over UDP) to prevent net::ERR_QUIC_PROTOCOL_ERROR on Gmail/Google services
 app.commandLine.appendSwitch('disable-quic');
-// Disable Chromium automation signal checked by Google Sign-In ("This browser or app may not be secure")
-app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
 // Avoid exposing a local address over WebRTC when a proxy is in use.
 app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
 // Encrypted DNS-over-HTTPS (DoH) — protects browsing queries from being logged by network servers or ISPs
@@ -74,10 +74,12 @@ let networkCoordinator: NetworkCoordinator;
 let vpnController: VpnController;
 let searchClient: SearchClient;
 let aiClient: AiClient;
+let googleOAuthService: GoogleOAuthService;
 const configuredTabSessions = new WeakSet<Session>();
 
 // ─── Chrome-compatible User-Agent & Client Hints ────────────────
-const CHROME_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const chromeVersion = process.versions.chrome || '130.0.6723.191';
+const CHROME_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`;
 
 // ─── Permission Hardening ───────────────────────────────────────
 
@@ -244,6 +246,7 @@ async function createMainWindow(): Promise<void> {
     setupSecurePermissions(targetSession);
     networkCoordinator.attachToSession(targetSession, false);
     vpnController.registerSession(targetSession);
+    void proxyManager.applyToSession(targetSession);
   };
   configureTabSession(tabSession);
 
@@ -519,6 +522,10 @@ function registerIpcHandlers(): void {
       const bounds = mainWindow.getContentBounds();
       const numHeight = clampToolbarHeight(height, bounds.height);
       toolbarView.setBounds({ x: 0, y: 0, width: bounds.width, height: numHeight });
+      if (tabManager) {
+        const tabOffset = numHeight <= 160 ? numHeight : 110;
+        tabManager.setToolbarHeight(tabOffset);
+      }
     }
   });
 
@@ -804,6 +811,24 @@ function registerIpcHandlers(): void {
     assertAuthorizedSender(event, IPC.BENCHMARK_RUN);
     return BenchmarkSuite.runBenchmark();
   });
+
+  // ─── Authentication & Identity (RFC 8252 & RFC 7636 PKCE) ─────
+  ipcMain.handle(IPC.AUTH_GOOGLE_SIGNIN, async (event, options?: unknown) => {
+    assertAuthorizedSender(event, IPC.AUTH_GOOGLE_SIGNIN);
+    if (!googleOAuthService) {
+      googleOAuthService = new GoogleOAuthService();
+    }
+    return googleOAuthService.startAuthFlow(typeof options === 'object' && options !== null ? options : {});
+  });
+
+  ipcMain.handle(IPC.AUTH_OPEN_EXTERNAL, async (event, url: unknown) => {
+    assertAuthorizedSender(event, IPC.AUTH_OPEN_EXTERNAL);
+    if (typeof url !== 'string' || !url) return false;
+    if (!googleOAuthService) {
+      googleOAuthService = new GoogleOAuthService();
+    }
+    return googleOAuthService.openInSystemBrowser(url);
+  });
 }
 
 // ─── Global User-Agent Fallback ────────────────────────────────
@@ -812,6 +837,7 @@ app.userAgentFallback = CHROME_UA;
 // ─── App Lifecycle ──────────────────────────────────────────────
 app.whenReady().then(async () => {
   setupCertificateHandling();
+  googleOAuthService = new GoogleOAuthService();
   registerIpcHandlers();
   registerWindowControls();
   setupDownloadListener();
@@ -831,6 +857,15 @@ app.whenReady().then(async () => {
   app.on('web-contents-created', (_event, contents) => {
     // Intercept window.open / target=_blank / popups
     contents.setWindowOpenHandler(({ url, features }) => {
+      if (url.startsWith('muthu-action://open-default-browser')) {
+        try {
+          const parsed = new URL(url);
+          const target = parsed.searchParams.get('url') || 'https://accounts.google.com';
+          void googleOAuthService.openInSystemBrowser(target);
+        } catch { /* ignore */ }
+        return { action: 'deny' };
+      }
+
       if (!shouldOpenInMuthu(url)) return { action: 'allow' };
 
       // Allow OAuth & Auth popups to preserve window.opener and postMessage
@@ -885,8 +920,10 @@ app.whenReady().then(async () => {
     event.preventDefault();
     if (url.startsWith('http://') || url.startsWith('https://')) {
       if (tabManager) tabManager.createTab(url);
-    } else {
+    } else if (isSafeExternalProtocol(url)) {
       shell.openExternal(url).catch(() => {});
+    } else {
+      console.warn(`[Security] Blocked unsafe external protocol request: ${url}`);
     }
   });
 

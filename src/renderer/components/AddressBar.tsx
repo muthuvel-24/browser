@@ -4,6 +4,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import type { AdBlockStats, VpnStatus, DownloadItemInfo } from '../../main/types';
+import { isGoogleAuthUrl, isGoogleSignInRejectionUrl } from '../../shared/auth-utils';
 import DownloadManager from './DownloadManager';
 import './AddressBar.css';
 
@@ -29,6 +30,7 @@ interface AddressBarProps {
   onAiClick?: () => void;
   onFindClick?: () => void;
   onDevToolsClick?: () => void;
+  onOpenDefaultBrowser?: (url: string) => void;
 }
 
 function isSecure(url: string): boolean {
@@ -66,7 +68,10 @@ const AddressBar: React.FC<AddressBarProps> = ({
   onAiClick,
   onFindClick,
   onDevToolsClick,
+  onOpenDefaultBrowser,
 }) => {
+  const isGoogleAuth = isGoogleAuthUrl(url);
+  const isGoogleRejected = isGoogleSignInRejectionUrl(url);
   const [inputValue, setInputValue] = useState(getDisplayUrl(url));
   const [isFocused, setIsFocused] = useState(false);
   const [pendingTarget, setPendingTarget] = useState<string | null>(null);
@@ -187,6 +192,27 @@ const AddressBar: React.FC<AddressBarProps> = ({
             autoComplete="off"
             id="url-input"
           />
+
+          {/* Action Chip: Prompt when on Google Accounts / Sign-In / Rejection */}
+          {isGoogleAuth && (
+            <button
+              type="button"
+              className={`url-handoff-chip ${isGoogleRejected ? 'url-handoff-chip--rejected' : ''}`}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onOpenDefaultBrowser?.(url);
+              }}
+              title="Open Google Sign-In in your system default browser (RFC 8252)"
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '5px' }}>
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+                <polyline points="15 3 21 3 21 9"></polyline>
+                <line x1="10" y1="14" x2="21" y2="3"></line>
+              </svg>
+              Open in Default Browser
+            </button>
+          )}
 
           {/* Inner Omnibox Icons (Voice Mic & Star) */}
           <div className="url-actions">

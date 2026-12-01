@@ -371,6 +371,18 @@ const muthuAPI = {
   windowClose: (): void => {
     ipcRenderer.send('window:close');
   },
+
+  // ─── Authentication & Identity ──────────────────────────────
+
+  /** Initiate desktop Google OAuth 2.0 flow using system default browser per RFC 8252. */
+  authGoogleSignIn: (options?: { clientId?: string; scopes?: string[] }): Promise<{ success: boolean; code?: string; error?: string }> => {
+    return ipcRenderer.invoke(IPC.AUTH_GOOGLE_SIGNIN, options);
+  },
+
+  /** Safely open an approved Google sign-in/service URL in the default browser. */
+  openExternalAuth: (url: string): Promise<boolean> => {
+    return ipcRenderer.invoke(IPC.AUTH_OPEN_EXTERNAL, url);
+  },
 };
 
 // Expose the API on window.muthuAPI
