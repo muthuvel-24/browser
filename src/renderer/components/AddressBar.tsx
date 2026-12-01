@@ -130,6 +130,20 @@ const AddressBar: React.FC<AddressBarProps> = ({
 
   const secure = isSecure(url);
 
+  const isVerifiedConnected = Boolean(vpnStatus?.enabled && vpnStatus.state === 'connected' && vpnStatus.verified !== false);
+  const getNetworkBadgeLabel = () => {
+    if (!vpnStatus || (!vpnStatus.enabled && vpnStatus.state === 'disconnected')) return 'Network: Direct';
+    if (vpnStatus.state === 'error') return 'Proxy/VPN: Error';
+    if (vpnStatus.state === 'connecting') return 'Verifying...';
+    if (vpnStatus.mode === 'https-proxy') return 'HTTPS Proxy';
+    if (vpnStatus.mode === 'http-proxy') return 'HTTP Proxy';
+    if (vpnStatus.mode === 'socks5-proxy') return 'SOCKS5 Proxy';
+    if ((vpnStatus.mode === 'wireguard-vpn' || vpnStatus.mode === 'openvpn-vpn') && isVerifiedConnected) {
+      return `VPN: ${vpnStatus.region}`;
+    }
+    return 'Network: Direct';
+  };
+
   return (
     <div className={`address-bar ${isPrivate ? 'address-bar--private' : ''}`} id="address-bar">
       {/* Navigation Buttons */}
@@ -263,18 +277,18 @@ const AddressBar: React.FC<AddressBarProps> = ({
           )}
         </button>
 
-        {/* Prominent Chrome VPN Control Button */}
+        {/* Network Privacy / Proxy / VPN Control Button */}
         <button
-          className={`vpn-toolbar-pill ${vpnStatus?.enabled ? 'vpn-toolbar-pill--active' : ''}`}
-          title={`Chrome VPN: ${vpnStatus?.enabled ? 'Protected (' + vpnStatus.region + ')' : 'Disconnected — Click to configure'}`}
+          className={`vpn-toolbar-pill ${isVerifiedConnected ? 'vpn-toolbar-pill--active' : ''}`}
+          title={`Network Mode: ${vpnStatus?.mode || 'direct'} (${vpnStatus?.endpoint || 'Direct connection'})`}
           onClick={onToggleVpnModal}
           id="btn-vpn-toolbar"
         >
-          <span className="vpn-pill-icon">{vpnStatus?.enabled ? '⚡' : '🛡️'}</span>
+          <span className="vpn-pill-icon">{isVerifiedConnected ? '⚡' : vpnStatus?.state === 'error' ? '⚠️' : '🛡️'}</span>
           <span className="vpn-pill-text">
-            {vpnStatus?.enabled ? `VPN: ${vpnStatus.region}` : 'VPN: OFF'}
+            {getNetworkBadgeLabel()}
           </span>
-          <span className={`vpn-pill-indicator ${vpnStatus?.enabled ? 'vpn-pill-indicator--on' : ''}`} />
+          <span className={`vpn-pill-indicator ${isVerifiedConnected ? 'vpn-pill-indicator--on' : ''}`} />
         </button>
 
         {/* AI Assistant Button */}

@@ -68,10 +68,16 @@ export const APPROVED_GOOGLE_AUTH_HOSTS = new Set([
  * Validates that an authentication URL has an HTTPS scheme and targets an approved Google domain.
  */
 export function isApprovedGoogleAuthUrl(url?: string | null): boolean {
-  if (!url || typeof url !== 'string') return false;
+  if (!url || typeof url !== 'string' || url.length > 2048) return false;
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(url.trim());
     if (parsed.protocol !== 'https:') {
+      return false;
+    }
+    if (parsed.username || parsed.password) {
+      return false;
+    }
+    if (parsed.port && parsed.port !== '443') {
       return false;
     }
     const host = parsed.hostname.toLowerCase();

@@ -10,17 +10,33 @@ public class SearchResponseDto {
     private List<WebResultDto> webResults;
     private List<String> relatedQueries;
     private boolean isOfflineFallback;
+    private String searchMode;
+    private String rankingStrategy;
+    private boolean keywordSearchUsed;
+    private boolean vectorSearchUsed;
 
     public SearchResponseDto() {}
 
     public SearchResponseDto(String query, AiAnswerDto aiAnswer, List<SourceDto> sources,
                              List<WebResultDto> webResults, List<String> relatedQueries) {
+        this(query, aiAnswer, sources, webResults, relatedQueries, "keyword_only",
+                "PostgreSQL full-text ts_rank only", !webResults.isEmpty(), false);
+    }
+
+    public SearchResponseDto(String query, AiAnswerDto aiAnswer, List<SourceDto> sources,
+                             List<WebResultDto> webResults, List<String> relatedQueries,
+                             String searchMode, String rankingStrategy,
+                             boolean keywordSearchUsed, boolean vectorSearchUsed) {
         this.query = query;
         this.aiAnswer = aiAnswer;
         this.sources = sources;
         this.webResults = webResults;
         this.relatedQueries = relatedQueries;
         this.isOfflineFallback = false;
+        this.searchMode = searchMode;
+        this.rankingStrategy = rankingStrategy;
+        this.keywordSearchUsed = keywordSearchUsed;
+        this.vectorSearchUsed = vectorSearchUsed;
     }
 
     public String getQuery() { return query; }
@@ -41,16 +57,34 @@ public class SearchResponseDto {
     public boolean isOfflineFallback() { return isOfflineFallback; }
     public void setOfflineFallback(boolean offlineFallback) { isOfflineFallback = offlineFallback; }
 
+    public String getSearchMode() { return searchMode; }
+    public void setSearchMode(String searchMode) { this.searchMode = searchMode; }
+
+    public String getRankingStrategy() { return rankingStrategy; }
+    public void setRankingStrategy(String rankingStrategy) { this.rankingStrategy = rankingStrategy; }
+
+    public boolean isKeywordSearchUsed() { return keywordSearchUsed; }
+    public void setKeywordSearchUsed(boolean keywordSearchUsed) { this.keywordSearchUsed = keywordSearchUsed; }
+
+    public boolean isVectorSearchUsed() { return vectorSearchUsed; }
+    public void setVectorSearchUsed(boolean vectorSearchUsed) { this.vectorSearchUsed = vectorSearchUsed; }
+
     public static class AiAnswerDto {
         private String text;
         private List<CitationDto> citations;
         private boolean hasSufficientEvidence;
+        private boolean synthesized;
 
         public AiAnswerDto() {}
         public AiAnswerDto(String text, List<CitationDto> citations, boolean hasSufficientEvidence) {
+            this(text, citations, hasSufficientEvidence, false);
+        }
+
+        public AiAnswerDto(String text, List<CitationDto> citations, boolean hasSufficientEvidence, boolean synthesized) {
             this.text = text;
             this.citations = citations;
             this.hasSufficientEvidence = hasSufficientEvidence;
+            this.synthesized = synthesized;
         }
 
         public String getText() { return text; }
@@ -61,6 +95,9 @@ public class SearchResponseDto {
 
         public boolean isHasSufficientEvidence() { return hasSufficientEvidence; }
         public void setHasSufficientEvidence(boolean hasSufficientEvidence) { this.hasSufficientEvidence = hasSufficientEvidence; }
+
+        public boolean isSynthesized() { return synthesized; }
+        public void setSynthesized(boolean synthesized) { this.synthesized = synthesized; }
     }
 
     public static class CitationDto {
@@ -127,20 +164,21 @@ public class SearchResponseDto {
         private String url;
         private String snippet;
         private String domain;
-        private double bm25Score;
+        private Double bm25Score;
         private double relevanceScore;
-        private double vectorScore; // Kept as alias for existing API clients
+        private Double vectorScore; // Null unless genuine vector similarity search ran
         private int finalRank;
 
         public WebResultDto() {}
-        public WebResultDto(String title, String url, String snippet, String domain, double bm25Score, double relevanceScore, int finalRank) {
+        public WebResultDto(String title, String url, String snippet, String domain,
+                            Double bm25Score, Double vectorScore, double relevanceScore, int finalRank) {
             this.title = title;
             this.url = url;
             this.snippet = snippet;
             this.domain = domain;
             this.bm25Score = bm25Score;
+            this.vectorScore = vectorScore;
             this.relevanceScore = relevanceScore;
-            this.vectorScore = relevanceScore;
             this.finalRank = finalRank;
         }
 
@@ -156,14 +194,14 @@ public class SearchResponseDto {
         public String getDomain() { return domain; }
         public void setDomain(String domain) { this.domain = domain; }
 
-        public double getBm25Score() { return bm25Score; }
-        public void setBm25Score(double bm25Score) { this.bm25Score = bm25Score; }
+        public Double getBm25Score() { return bm25Score; }
+        public void setBm25Score(Double bm25Score) { this.bm25Score = bm25Score; }
 
         public double getRelevanceScore() { return relevanceScore; }
-        public void setRelevanceScore(double relevanceScore) { this.relevanceScore = relevanceScore; this.vectorScore = relevanceScore; }
+        public void setRelevanceScore(double relevanceScore) { this.relevanceScore = relevanceScore; }
 
-        public double getVectorScore() { return vectorScore; }
-        public void setVectorScore(double vectorScore) { this.vectorScore = vectorScore; this.relevanceScore = vectorScore; }
+        public Double getVectorScore() { return vectorScore; }
+        public void setVectorScore(Double vectorScore) { this.vectorScore = vectorScore; }
 
         public int getFinalRank() { return finalRank; }
         public void setFinalRank(int finalRank) { this.finalRank = finalRank; }

@@ -35,6 +35,7 @@ public class PoliteCrawlerService {
     private final SafeUrlValidator safeUrlValidator;
     private final SafeHttpConnector safeHttpConnector;
     private final RobotsTxtParser robotsTxtParser;
+    private final EmbeddingService embeddingService;
 
     private final Map<String, Long> domainLastVisit = new ConcurrentHashMap<>();
     private final Set<String> visitedUrls = Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -45,14 +46,24 @@ public class PoliteCrawlerService {
     @Value("${crawler.user-agent:MuthuBrowserBot/1.0}")
     private String userAgent;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public PoliteCrawlerService(DocumentRepository documentRepository,
                                 SafeUrlValidator safeUrlValidator,
                                 SafeHttpConnector safeHttpConnector,
-                                RobotsTxtParser robotsTxtParser) {
+                                RobotsTxtParser robotsTxtParser,
+                                EmbeddingService embeddingService) {
         this.documentRepository = documentRepository;
         this.safeUrlValidator = safeUrlValidator;
         this.safeHttpConnector = safeHttpConnector;
         this.robotsTxtParser = robotsTxtParser;
+        this.embeddingService = embeddingService;
+    }
+
+    public PoliteCrawlerService(DocumentRepository documentRepository,
+                                SafeUrlValidator safeUrlValidator,
+                                SafeHttpConnector safeHttpConnector,
+                                RobotsTxtParser robotsTxtParser) {
+        this(documentRepository, safeUrlValidator, safeHttpConnector, robotsTxtParser, null);
     }
 
     /**
@@ -200,6 +211,12 @@ public class PoliteCrawlerService {
             String docId = UUID.nameUUIDFromBytes(targetUrl.getBytes(StandardCharsets.UTF_8)).toString();
             DocumentEntity entity = new DocumentEntity(docId, targetUrl, title, snippet, bodyText, domain);
             documentRepository.save(entity);
+            if (embeddingService != null) {
+                Optional<float[]> vecOpt = embeddingService.generateEmbedding(title + "\n" + bodyText);
+                if (vecOpt.isPresent()) {
+                    documentRepository.updateEmbedding(docId, EmbeddingService.toPgVectorLiteral(vecOpt.get()));
+                }
+            }
             log.info("Indexed document: [{}] - {}", docId, title);
 
             // Follow internal links if depth permits (strictly within same domain)

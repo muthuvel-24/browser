@@ -26,9 +26,10 @@ import { AiClient } from './ai-client';
 import { BenchmarkSuite } from './benchmark';
 import { NetworkCoordinator } from './network-coordinator';
 import { GoogleOAuthService } from './google-oauth-service';
+import { isApprovedGoogleAuthUrl } from '../shared/auth-utils';
 import { normalizeUrl, isAuthOrPopup } from './url-utils';
 import { IPC } from '../shared/ipc-channels';
-import type { VpnRegion } from './types';
+import type { VpnRegion, ProxyProtocol } from './types';
 import type { BrowserSettings, ClearDataOptions } from './settings-types';
 import {
   setupCertificateHandling,
@@ -139,6 +140,7 @@ async function createMainWindow(): Promise<void> {
       contextIsolation: true,
       sandbox: false,  // needed for preload script IPC
       nodeIntegration: false,
+      partition: 'muthu-toolbar',
     },
   });
 
@@ -163,7 +165,9 @@ async function createMainWindow(): Promise<void> {
 
   // ─── Sessions setup ──────────────────────────────────────────
   const tabSession = session.fromPartition('persist:muthu');
+  const incognitoSession = session.fromPartition('muthu-incognito');
   tabSession.setUserAgent(CHROME_UA);
+  incognitoSession.setUserAgent(CHROME_UA);
   session.defaultSession.setUserAgent(CHROME_UA);
 
   // ─── Permission Manager ─────────────────────────────────────
@@ -173,10 +177,6 @@ async function createMainWindow(): Promise<void> {
       toolbarView.webContents.send(IPC.PERMISSION_REQUEST, prompt);
     }
   };
-
-  // Enforce secure permission handlers
-  setupSecurePermissions(tabSession);
-  setupSecurePermissions(session.defaultSession);
 
   // ─── Privacy Engine & AdBlock Engine ────────────────────────
   privacyEngine = new PrivacyEngine();
@@ -200,19 +200,25 @@ async function createMainWindow(): Promise<void> {
 
   // ─── Unified Network Coordinator (Single Authoritative webRequest Owner) ──
   networkCoordinator = new NetworkCoordinator(privacyEngine, adBlockEngine, settingsStore);
-  networkCoordinator.attachToSession(tabSession, false);
-  networkCoordinator.attachToSession(session.defaultSession, false);
   if (toolbarView) {
     networkCoordinator.attachToSession(toolbarView.webContents.session, true);
   }
 
   // ─── VPN & Tunnel Controller ────────────────────────────────
   vpnController = new VpnController();
-  vpnController.registerSession(tabSession);
-  vpnController.registerSession(session.defaultSession);
   vpnController.on('status-changed', (status) => {
     if (toolbarView && !toolbarView.webContents.isDestroyed()) {
-      toolbarView.webContents.send(IPC.VPN_STATUS_CHANGED, status);
+      toolbarView.webContents.send(IPC.VPN_STATUS_CHANGED, {
+        enabled: status.state === 'connected',
+        region: 'US',
+        state: status.state,
+        mode: status.networkMode,
+        protocol: status.proxyInfo?.protocol ?? status.tunnelInfo.protocol,
+        verified: status.verified,
+        transportEncrypted: status.transportEncrypted,
+        endpoint: status.tunnelInfo.endpoint || status.selectedLocation,
+        message: status.message,
+      });
     }
   });
 
@@ -239,16 +245,19 @@ async function createMainWindow(): Promise<void> {
     privacyEngine.setWhitelist(settings.adBlockerWhitelist);
   };
 
-  const configureTabSession = (targetSession: Session) => {
-    if (configuredTabSessions.has(targetSession)) return;
-    configuredTabSessions.add(targetSession);
-    targetSession.setUserAgent(CHROME_UA);
-    setupSecurePermissions(targetSession);
-    networkCoordinator.attachToSession(targetSession, false);
+  const configureTabSession = async (targetSession: Session): Promise<void> => {
+    if (!configuredTabSessions.has(targetSession)) {
+      configuredTabSessions.add(targetSession);
+      targetSession.setUserAgent(CHROME_UA);
+      setupSecurePermissions(targetSession);
+      networkCoordinator.attachToSession(targetSession, false);
+    }
     vpnController.registerSession(targetSession);
-    void proxyManager.applyToSession(targetSession);
+    await proxyManager.applyToSession(targetSession);
   };
-  configureTabSession(tabSession);
+  await configureTabSession(tabSession);
+  await configureTabSession(incognitoSession);
+  await configureTabSession(session.defaultSession);
 
   // ─── Tab Manager ─────────────────────────────────────────────
   tabManager = new TabManager(mainWindow, configureTabSession);
@@ -302,6 +311,11 @@ async function createMainWindow(): Promise<void> {
 }
 
 // ─── Window Control IPC ─────────────────────────────────────────
+function expectedProdToolbarPath(): string | undefined {
+  if (MAIN_WINDOW_VITE_DEV_SERVER_URL) return undefined;
+  return path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`);
+}
+
 function registerWindowControls(): void {
   function isFromToolbar(event: Electron.IpcMainEvent): boolean {
     return Boolean(
@@ -311,7 +325,8 @@ function registerWindowControls(): void {
         event,
         toolbarView.webContents.id,
         MAIN_WINDOW_VITE_DEV_SERVER_URL,
-        MAIN_WINDOW_VITE_NAME
+        MAIN_WINDOW_VITE_NAME,
+        expectedProdToolbarPath()
       )
     );
   }
@@ -426,7 +441,8 @@ function registerIpcHandlers(): void {
         event,
         toolbarView.webContents.id,
         MAIN_WINDOW_VITE_DEV_SERVER_URL,
-        MAIN_WINDOW_VITE_NAME
+        MAIN_WINDOW_VITE_NAME,
+        expectedProdToolbarPath()
       )
     ) {
       console.warn(
@@ -576,12 +592,19 @@ function registerIpcHandlers(): void {
     assertAuthorizedSender(event, IPC.VPN_ENABLE);
     const validRegions = new Set<VpnRegion>(['US', 'EU', 'Asia']);
     const safeRegion = validRegions.has(region) ? region : 'US';
+    if (proxyManager?.isEnabled()) {
+      await proxyManager.disable();
+    }
     const locMap: Record<VpnRegion, string> = { US: 'us-east', EU: 'eu-central', Asia: 'asia-sg' };
     const res = await vpnController.connectVpn(locMap[safeRegion]);
     return {
-      enabled: res.state === 'connected',
+      enabled: res.state === 'connected' && res.verified,
       region: safeRegion,
       state: res.state,
+      mode: res.networkMode,
+      protocol: res.tunnelInfo.protocol,
+      verified: res.verified,
+      transportEncrypted: res.transportEncrypted,
       endpoint: res.tunnelInfo.endpoint || 'none',
       message: res.message,
     };
@@ -589,31 +612,74 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(IPC.VPN_DISABLE, async (event) => {
     assertAuthorizedSender(event, IPC.VPN_DISABLE);
-    const res = await vpnController.disconnectVpn();
+    if (proxyManager?.isEnabled()) {
+      await proxyManager.disable();
+    }
+    const res = await vpnController.setDirect();
     return {
       enabled: false,
-      region: 'US',
+      region: 'US' as VpnRegion,
       state: res.state,
-      endpoint: 'none',
+      mode: 'direct' as const,
+      verified: false,
+      transportEncrypted: false,
+      endpoint: 'Direct connection',
       message: res.message,
     };
   });
 
+  ipcMain.handle(IPC.PROXY_ENABLE, async (event, config?: unknown) => {
+    assertAuthorizedSender(event, IPC.PROXY_ENABLE);
+    if (!config || typeof config !== 'object') {
+      return proxyManager.enable('US');
+    }
+    const raw = config as Record<string, unknown>;
+    const validRegions = new Set<VpnRegion>(['US', 'EU', 'Asia']);
+    const safeRegion = typeof raw.region === 'string' && validRegions.has(raw.region as VpnRegion)
+      ? (raw.region as VpnRegion)
+      : 'US';
+    if (typeof raw.host === 'string' && raw.host.trim()) {
+      const protocol = (raw.protocol === 'http' || raw.protocol === 'https' || raw.protocol === 'socks5')
+        ? (raw.protocol as ProxyProtocol)
+        : 'socks5';
+      const port = Number(raw.port);
+      return proxyManager.enableCustomProxy({
+        protocol,
+        host: raw.host.trim(),
+        port,
+        region: safeRegion,
+      });
+    }
+    return proxyManager.enable(safeRegion);
+  });
+
+  ipcMain.handle(IPC.PROXY_DISABLE, async (event) => {
+    assertAuthorizedSender(event, IPC.PROXY_DISABLE);
+    return proxyManager.disable();
+  });
+
   ipcMain.handle(IPC.VPN_GET_STATUS, (event) => {
     assertAuthorizedSender(event, IPC.VPN_GET_STATUS);
+    if (proxyManager?.isEnabled()) {
+      return proxyManager.getStatus();
+    }
     const status = vpnController.getStatus();
     return {
-      enabled: status.state === 'connected',
-      region: (status.selectedLocation || 'US') as VpnRegion,
+      enabled: status.state === 'connected' && status.verified,
+      region: 'US' as VpnRegion,
       state: status.state,
-      endpoint: status.tunnelInfo.endpoint || 'none',
+      mode: status.networkMode,
+      protocol: status.proxyInfo?.protocol ?? status.tunnelInfo.protocol,
+      verified: status.verified,
+      transportEncrypted: status.transportEncrypted,
+      endpoint: status.tunnelInfo.endpoint || status.selectedLocation,
       message: status.message,
     };
   });
 
   ipcMain.handle(IPC.VPN_CHECK_IP, async (event) => {
     assertAuthorizedSender(event, IPC.VPN_CHECK_IP);
-    return proxyManager?.checkIp() ?? { ip: 'Direct connection', status: 'Direct', encrypted: false };
+    return proxyManager.checkIp();
   });
 
   ipcMain.handle(IPC.ADBLOCK_GET_STATS, (event) => {
@@ -818,12 +884,46 @@ function registerIpcHandlers(): void {
     if (!googleOAuthService) {
       googleOAuthService = new GoogleOAuthService();
     }
-    return googleOAuthService.startAuthFlow(typeof options === 'object' && options !== null ? options : {});
+    const rawOpts = typeof options === 'object' && options !== null ? (options as Record<string, unknown>) : {};
+    const safeOpts = {
+      clientId: typeof rawOpts.clientId === 'string' && rawOpts.clientId.length <= 256 ? rawOpts.clientId : undefined,
+      scopes: Array.isArray(rawOpts.scopes)
+        ? rawOpts.scopes.filter((s): s is string => typeof s === 'string' && s.length <= 128).slice(0, 10)
+        : undefined,
+    };
+    return googleOAuthService.startAuthFlow(safeOpts);
+  });
+
+  ipcMain.handle(IPC.AUTH_GET_STATUS, (event) => {
+    assertAuthorizedSender(event, IPC.AUTH_GET_STATUS);
+    if (!googleOAuthService) {
+      googleOAuthService = new GoogleOAuthService();
+    }
+    return googleOAuthService.getAuthStatus();
+  });
+
+  ipcMain.handle(IPC.AUTH_REFRESH_TOKEN, async (event) => {
+    assertAuthorizedSender(event, IPC.AUTH_REFRESH_TOKEN);
+    if (!googleOAuthService) {
+      googleOAuthService = new GoogleOAuthService();
+    }
+    return googleOAuthService.refreshAccessToken();
+  });
+
+  ipcMain.handle(IPC.AUTH_SIGN_OUT, (event) => {
+    assertAuthorizedSender(event, IPC.AUTH_SIGN_OUT);
+    if (!googleOAuthService) {
+      googleOAuthService = new GoogleOAuthService();
+    }
+    return googleOAuthService.signOut();
   });
 
   ipcMain.handle(IPC.AUTH_OPEN_EXTERNAL, async (event, url: unknown) => {
     assertAuthorizedSender(event, IPC.AUTH_OPEN_EXTERNAL);
-    if (typeof url !== 'string' || !url) return false;
+    if (typeof url !== 'string' || !isApprovedGoogleAuthUrl(url)) {
+      console.warn('[IPC Security] Rejected unapproved URL for external browser handoff.');
+      return false;
+    }
     if (!googleOAuthService) {
       googleOAuthService = new GoogleOAuthService();
     }
@@ -857,16 +957,16 @@ app.whenReady().then(async () => {
   app.on('web-contents-created', (_event, contents) => {
     // Intercept window.open / target=_blank / popups
     contents.setWindowOpenHandler(({ url, features }) => {
-      if (url.startsWith('muthu-action://open-default-browser')) {
-        try {
-          const parsed = new URL(url);
-          const target = parsed.searchParams.get('url') || 'https://accounts.google.com';
-          void googleOAuthService.openInSystemBrowser(target);
-        } catch { /* ignore */ }
+      if (url.startsWith('muthu-action:')) {
+        console.warn('[Security] Denied untrusted web contents attempt to invoke muthu-action: via window.open');
         return { action: 'deny' };
       }
 
       if (!shouldOpenInMuthu(url)) return { action: 'allow' };
+
+      const ownerPartition = contents.session === session.fromPartition('muthu-incognito')
+        ? 'muthu-incognito'
+        : 'persist:muthu';
 
       // Allow OAuth & Auth popups to preserve window.opener and postMessage
       if (isAuthOrPopup(url, features)) {
@@ -885,7 +985,7 @@ app.whenReady().then(async () => {
               contextIsolation: true,
               nodeIntegration: false,
               preload: path.join(__dirname, 'tab-preload.js'),
-              partition: 'persist:muthu',
+              partition: ownerPartition,
             },
           },
         };
@@ -893,7 +993,7 @@ app.whenReady().then(async () => {
 
       console.log(`[Muthu] Intercepted new-window → tab: ${url}`);
       setImmediate(() => {
-        if (tabManager) tabManager.createTab(url);
+        if (tabManager) tabManager.createTab(url, ownerPartition === 'muthu-incognito');
       });
       return { action: 'deny' };
     });
@@ -904,11 +1004,9 @@ app.whenReady().then(async () => {
       console.warn('[Security] Prevented unauthorized <webview> attachment');
     });
 
-    // Intercept navigation within sub-frames that try to open external URLs
+    // Block unsafe custom or script schemes in any sub-frame navigation
     contents.on('will-navigate', (event, url) => {
-      // Block navigation away from devtools or internal pages that somehow
-      // escaped to an external browser; let normal page navigation proceed
-      if (url.startsWith('javascript:') || url.startsWith('vbscript:')) {
+      if (url.startsWith('muthu-action:') || url.startsWith('javascript:') || url.startsWith('vbscript:')) {
         event.preventDefault();
       }
     });

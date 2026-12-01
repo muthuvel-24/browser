@@ -19,6 +19,7 @@ import type {
   BrowserSettings,
   ClearDataOptions,
 } from '../../main/types';
+import { isApprovedGoogleAuthUrl } from '../../shared/auth-utils';
 
 /** Default settings fallback */
 const DEFAULT_SETTINGS_STATE: BrowserSettings = {
@@ -128,6 +129,8 @@ export function useIpc(): IpcState & {
   stopLoading: () => void;
   vpnEnable: (region: string) => void;
   vpnDisable: () => void;
+  proxyEnable: (config?: { protocol?: 'http' | 'https' | 'socks5'; host?: string; port?: number; region?: VpnRegion }) => Promise<VpnStatus | undefined>;
+  proxyDisable: () => Promise<VpnStatus | undefined>;
   restoreTab: (tabId: string) => void;
   findInPage: (text: string, options?: { forward?: boolean; findNext?: boolean }) => void;
   findStop: (action?: 'clearSelection' | 'keepSelection' | 'activateSelection') => void;
@@ -408,11 +411,33 @@ export function useIpc(): IpcState & {
       api.vpnDisable().then((newStatus) => {
         if (newStatus) setVpnStatus(newStatus);
       }).catch(() => {
-        setVpnStatus({ enabled: false, region: 'US', state: 'disconnected', endpoint: 'none' });
+        setVpnStatus({ enabled: false, region: 'US', state: 'disconnected', mode: 'direct', verified: false, transportEncrypted: false, endpoint: 'Direct connection' });
       });
     } else {
-      setVpnStatus({ enabled: false, region: 'US', state: 'disconnected', endpoint: 'none' });
+      setVpnStatus({ enabled: false, region: 'US', state: 'disconnected', mode: 'direct', verified: false, transportEncrypted: false, endpoint: 'Direct connection' });
     }
+  }, []);
+
+  const proxyEnable = useCallback(async (config?: { protocol?: 'http' | 'https' | 'socks5'; host?: string; port?: number; region?: VpnRegion }) => {
+    const api = getApi();
+    if (api?.proxyEnable) {
+      const next = await api.proxyEnable(config);
+      if (next) setVpnStatus(next);
+      return next;
+    }
+    const errStatus: VpnStatus = { enabled: false, region: 'US', state: 'error', mode: 'direct', verified: false, transportEncrypted: false, endpoint: 'Unavailable in browser preview' };
+    setVpnStatus(errStatus);
+    return errStatus;
+  }, []);
+
+  const proxyDisable = useCallback(async () => {
+    const api = getApi();
+    if (api?.proxyDisable) {
+      const next = await api.proxyDisable();
+      if (next) setVpnStatus(next);
+      return next;
+    }
+    return undefined;
   }, []);
 
   const restoreTab = useCallback((tabId: string) => {
@@ -538,11 +563,14 @@ export function useIpc(): IpcState & {
   }, []);
 
   const openExternalAuth = useCallback(async (url: string): Promise<boolean> => {
+    if (!isApprovedGoogleAuthUrl(url)) {
+      return false;
+    }
     const api = getApi();
     if (api?.openExternalAuth) {
       return api.openExternalAuth(url);
     }
-    window.open(url, '_blank');
+    window.open(url, '_blank', 'noopener,noreferrer');
     return true;
   }, []);
 
@@ -568,6 +596,8 @@ export function useIpc(): IpcState & {
     stopLoading,
     vpnEnable,
     vpnDisable,
+    proxyEnable,
+    proxyDisable,
     restoreTab,
     findInPage,
     findStop,

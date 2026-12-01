@@ -49,8 +49,11 @@ export interface ProxyConfig {
 
 export interface NetworkPrivacyStatus {
   mode: NetworkRoutingMode;
+  networkMode: 'direct' | 'http-proxy' | 'https-proxy' | 'socks5-proxy' | 'wireguard-vpn' | 'openvpn-vpn';
   state: VpnTunnelState;
   selectedLocation: string;
+  verified: boolean;
+  transportEncrypted: boolean;
   tunnelInfo: {
     protocol?: string;
     endpoint?: string;
@@ -66,6 +69,12 @@ export interface NetworkPrivacyStatus {
     port: number;
   };
   message?: string;
+}
+
+export interface SetProxyOptions {
+  verifyUrl?: string;
+  proxyBypassRules?: string;
+  probeTimeoutMs?: number;
 }
 
 /** Standard Windows installation paths for WireGuard and OpenVPN */
@@ -87,6 +96,9 @@ export class VpnController extends EventEmitter {
   private state: VpnTunnelState = 'disconnected';
   private activeConfig: VpnTunnelConfig | null = null;
   private activeProxy: ProxyConfig | null = null;
+  private activeProxyRule = '';
+  private activeBypassRules = '<local>';
+  private verified = false;
   private message: string | undefined;
   private tunnelProcess: ChildProcess | null = null;
   private readonly managedSessions = new Set<Session>();
@@ -104,6 +116,9 @@ export class VpnController extends EventEmitter {
 
   public registerSession(session: Session): void {
     this.managedSessions.add(session);
+    if (this.mode === 'proxy' && this.activeProxyRule) {
+      void session.setProxy({ proxyRules: this.activeProxyRule, proxyBypassRules: this.activeBypassRules });
+    }
   }
 
   /**
@@ -233,12 +248,14 @@ export class VpnController extends EventEmitter {
       };
 
       this.state = 'connected';
+      this.verified = true;
       this.message = undefined;
       console.log(`[VPN] Genuine ${protocol} tunnel active: ${this.activeConfig.endpoint} (${interfaceName})`);
       this.emitStatus();
       return this.getStatus();
     } catch (err: any) {
       this.state = 'error';
+      this.verified = false;
       this.message = `Failed to start tunnel: ${err.message || 'Unknown error'}`;
       this.emitStatus();
       return this.getStatus();
@@ -359,6 +376,7 @@ export class VpnController extends EventEmitter {
 
     this.mode = 'direct';
     this.state = 'disconnected';
+    this.verified = false;
     this.activeConfig = null;
     this.message = undefined;
 
@@ -373,25 +391,90 @@ export class VpnController extends EventEmitter {
   }
 
   /**
-   * Configure HTTP/SOCKS5 Proxy (Explicitly distinguished from VPN).
+   * Configure HTTP / HTTPS / SOCKS5 Proxy (explicitly distinguished from VPN tunnels).
+   * Verifies reachability through the actual managed Electron session before reporting connected.
    */
-  async setProxy(config: ProxyConfig): Promise<NetworkPrivacyStatus> {
+  async setProxy(config: ProxyConfig, options: SetProxyOptions = {}): Promise<NetworkPrivacyStatus> {
     this.mode = 'proxy';
     this.activeProxy = config;
+    this.verified = false;
+    this.state = 'connecting';
+
     const rule = `${config.protocol}://${config.host}:${config.port}`;
-
-    await Promise.all(
-      [...this.managedSessions].map(async (s) => {
-        await s.setProxy({ proxyRules: rule, proxyBypassRules: '<local>' });
-        await s.clearHostResolverCache();
-        await s.clearAuthCache();
-      })
-    );
-
-    this.message = `Custom proxy active: ${rule}`;
-    console.log(`[Proxy] Active: ${rule}`);
+    const bypassRules = options.proxyBypassRules ?? '<local>';
+    this.activeProxyRule = rule;
+    this.activeBypassRules = bypassRules;
     this.emitStatus();
-    return this.getStatus();
+
+    if (this.managedSessions.size === 0) {
+      this.state = 'error';
+      this.message = `${config.protocol.toUpperCase()} proxy configured, but no managed Electron session is available to verify reachability.`;
+      this.emitStatus();
+      return this.getStatus();
+    }
+
+    try {
+      await Promise.all(
+        [...this.managedSessions].map(async (s) => {
+          await s.setProxy({ proxyRules: rule, proxyBypassRules: bypassRules });
+          await s.clearHostResolverCache();
+          await s.clearAuthCache();
+        })
+      );
+    } catch (err) {
+      this.state = 'error';
+      this.activeProxyRule = '';
+      this.message = `Failed to configure ${config.protocol.toUpperCase()} proxy: ${err instanceof Error ? err.message : 'setProxy failed'}`;
+      this.emitStatus();
+      return this.getStatus();
+    }
+
+    const activeSession = [...this.managedSessions][0];
+    const probeUrl = options.verifyUrl || 'https://api.ipify.org?format=json';
+    if (typeof (activeSession as unknown as { resolveProxy?: (u: string) => Promise<string> }).resolveProxy === 'function') {
+      const resolved = await (activeSession as unknown as { resolveProxy: (u: string) => Promise<string> }).resolveProxy(probeUrl);
+      if (!resolved || resolved.trim().toUpperCase().startsWith('DIRECT')) {
+        this.state = 'error';
+        this.verified = false;
+        this.message = `${config.protocol.toUpperCase()} proxy fail-closed check failed (resolved to DIRECT).`;
+        this.emitStatus();
+        return this.getStatus();
+      }
+    }
+
+    if (typeof activeSession.fetch !== 'function') {
+      this.state = 'error';
+      this.verified = false;
+      this.message = `${config.protocol.toUpperCase()} proxy enforced fail-closed, but managed session.fetch is unavailable to verify reachability.`;
+      this.emitStatus();
+      return this.getStatus();
+    }
+
+    try {
+      const res = await activeSession.fetch(probeUrl, {
+        method: 'GET',
+        signal: AbortSignal.timeout(options.probeTimeoutMs ?? 5000),
+      });
+      if (!res || res.status >= 500) {
+        this.state = 'error';
+        this.verified = false;
+        this.message = `${config.protocol.toUpperCase()} proxy reachability check failed with HTTP ${res?.status ?? 'error'} (fail-closed retained).`;
+        this.emitStatus();
+        return this.getStatus();
+      }
+      this.verified = true;
+      this.state = 'connected';
+      this.message = `${config.protocol.toUpperCase()} proxy verified via managed session (${rule})`;
+      console.log(`[Proxy] Verified active: ${rule}`);
+      this.emitStatus();
+      return this.getStatus();
+    } catch (err) {
+      this.verified = false;
+      this.state = 'error';
+      this.message = `${config.protocol.toUpperCase()} proxy (${rule}) unreachable: ${err instanceof Error ? err.message : 'connection failed'} (fail-closed retained).`;
+      this.emitStatus();
+      return this.getStatus();
+    }
   }
 
   /**
@@ -403,7 +486,10 @@ export class VpnController extends EventEmitter {
     }
 
     this.mode = 'direct';
+    this.state = 'disconnected';
+    this.verified = false;
     this.activeProxy = null;
+    this.activeProxyRule = '';
 
     await Promise.all(
       [...this.managedSessions].map(async (s) => {
@@ -419,15 +505,38 @@ export class VpnController extends EventEmitter {
   }
 
   public getStatus(): NetworkPrivacyStatus {
+    let networkMode: NetworkPrivacyStatus['networkMode'] = 'direct';
+    let transportEncrypted = false;
+    if (this.mode === 'proxy' && this.activeProxy) {
+      if (this.activeProxy.protocol === 'https') {
+        networkMode = 'https-proxy';
+        transportEncrypted = true;
+      } else if (this.activeProxy.protocol === 'http') {
+        networkMode = 'http-proxy';
+      } else {
+        networkMode = 'socks5-proxy';
+      }
+    } else if (this.mode === 'vpn' && this.activeConfig) {
+      networkMode = this.activeConfig.protocol === 'openvpn' ? 'openvpn-vpn' : 'wireguard-vpn';
+      transportEncrypted = this.state === 'connected';
+    }
+
+    const isVerified = this.state === 'connected' && this.verified;
     return {
       mode: this.mode,
+      networkMode,
       state: this.state,
-      selectedLocation: this.activeConfig?.location || 'Direct Connection',
+      selectedLocation:
+        this.mode === 'proxy' && this.activeProxy
+          ? (this.activeProxy.label || `${this.activeProxy.protocol.toUpperCase()} ${this.activeProxy.host}:${this.activeProxy.port}`)
+          : (this.activeConfig?.location || 'Direct Connection'),
+      verified: isVerified,
+      transportEncrypted,
       tunnelInfo: {
-        protocol: this.activeConfig?.protocol,
-        endpoint: this.activeConfig?.endpoint,
-        interfaceName: this.activeConfig?.interfaceName,
-        verified: this.state === 'connected',
+        protocol: this.mode === 'vpn' ? this.activeConfig?.protocol : undefined,
+        endpoint: this.mode === 'vpn' ? this.activeConfig?.endpoint : undefined,
+        interfaceName: this.mode === 'vpn' ? this.activeConfig?.interfaceName : undefined,
+        verified: this.mode === 'vpn' && isVerified,
       },
       proxyInfo: this.activeProxy ? { ...this.activeProxy } : undefined,
       message: this.message,

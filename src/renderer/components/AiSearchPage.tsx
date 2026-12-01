@@ -7,6 +7,19 @@ interface AiSearchPageProps {
   onNavigate: (url: string) => void;
 }
 
+function getSearchModeBadge(searchData: AiSearchResult): string {
+  if (searchData.isOfflineFallback) {
+    return 'Offline Local TF-IDF Only (Backend Unreachable)';
+  }
+  if (searchData.searchMode === 'hybrid_rrf') {
+    return 'Hybrid Search (PostgreSQL FTS + pgvector RRF k=60)';
+  }
+  if (searchData.searchMode === 'vector_only') {
+    return 'Vector Similarity Search (pgvector)';
+  }
+  return 'Keyword Full-Text Search (PostgreSQL ts_rank)';
+}
+
 export const AiSearchPage: React.FC<AiSearchPageProps> = ({ searchData, onNavigate }) => {
   const { query, aiAnswer, sources, webResults, relatedQueries } = searchData;
 
@@ -14,22 +27,24 @@ export const AiSearchPage: React.FC<AiSearchPageProps> = ({ searchData, onNaviga
     <div className="ai-search-container">
       {/* Search Header */}
       <div className="ai-search-header">
-        <h1 className="ai-search-title">AI Hybrid Search: <span className="ai-search-query">"{query}"</span></h1>
+        <h1 className="ai-search-title">Search Results: <span className="ai-search-query">"{query}"</span></h1>
         <div className="ai-search-badge-row">
-          <span className="search-pill-badge">⚡ BM25 Keyword + Vector Semantic</span>
-          <span className="search-pill-badge">🛡️ Privacy Protected (Zero Profile Logging)</span>
+          <span className="search-pill-badge">{getSearchModeBadge(searchData)}</span>
+          <span className="search-pill-badge">
+            {aiAnswer.synthesized ? 'AI Answer Synthesized' : 'No AI Synthesis (Source Results Only)'}
+          </span>
         </div>
       </div>
 
-      {/* 1. AI Synthesized Answer Card */}
+      {/* 1. Search Summary / Synthesis Status Card */}
       <div className="ai-answer-card">
         <div className="ai-answer-header">
           <div className="ai-answer-label">
-            <span className="ai-sparkle-icon">✨</span>
-            <strong>AI Synthesized Answer</strong>
+            <span className="ai-sparkle-icon">ℹ️</span>
+            <strong>{aiAnswer.synthesized ? 'AI Synthesized Answer' : 'Retrieval Summary'}</strong>
           </div>
           <span className="ai-evidence-tag">
-            {aiAnswer.hasSufficientEvidence ? 'Evidence-Backed' : 'Limited Evidence'}
+            {aiAnswer.synthesized ? 'LLM Synthesized' : 'Un-synthesized'}
           </span>
         </div>
 
@@ -37,18 +52,17 @@ export const AiSearchPage: React.FC<AiSearchPageProps> = ({ searchData, onNaviga
           <p className="ai-answer-text">{aiAnswer.text}</p>
         </div>
 
-        {/* Citations and Disclaimers */}
         <div className="ai-answer-footer">
           <small className="ai-disclaimer">
-            Information synthesized from retrieved web corpus. Always verify primary sources.
+            {searchData.rankingStrategy || 'Results ranked directly from database retrieval without fabricated summaries.'}
           </small>
         </div>
       </div>
 
-      {/* 2. Cited Sources Carousel */}
+      {/* 2. Primary Sources Carousel */}
       {sources && sources.length > 0 && (
         <div className="ai-sources-section">
-          <h3 className="section-heading">Primary Sources ({sources.length})</h3>
+          <h3 className="section-heading">Matched Sources ({sources.length})</h3>
           <div className="ai-sources-grid">
             {sources.map((src, idx) => (
               <div
@@ -72,21 +86,29 @@ export const AiSearchPage: React.FC<AiSearchPageProps> = ({ searchData, onNaviga
       <div className="ai-web-results-section">
         <h3 className="section-heading">Ranked Search Results</h3>
         <div className="web-results-list">
-          {webResults.map((item) => (
-            <div key={item.url} className="web-result-item">
-              <div className="web-result-meta">
-                <span className="web-result-domain">{item.domain}</span>
-                <span className="web-result-score">Match Score: {Math.round((item.bm25Score * 0.4 + item.vectorScore * 0.6) * 100)}%</span>
+          {webResults.map((item) => {
+            const displayScore = item.relevanceScore ?? item.bm25Score ?? 0;
+            return (
+              <div key={item.url} className="web-result-item">
+                <div className="web-result-meta">
+                  <span className="web-result-domain">{item.domain}</span>
+                  <span className="web-result-score">
+                    Score: {Math.round(displayScore * 100)}%
+                    {item.vectorScore !== null && item.vectorScore !== undefined
+                      ? ` (Vector: ${Math.round(item.vectorScore * 100)}%)`
+                      : ' (Keyword Only)'}
+                  </span>
+                </div>
+                <h4
+                  className="web-result-title"
+                  onClick={() => onNavigate(item.url)}
+                >
+                  {item.title}
+                </h4>
+                <p className="web-result-snippet">{item.snippet}</p>
               </div>
-              <h4
-                className="web-result-title"
-                onClick={() => onNavigate(item.url)}
-              >
-                {item.title}
-              </h4>
-              <p className="web-result-snippet">{item.snippet}</p>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 

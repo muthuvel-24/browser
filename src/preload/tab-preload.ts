@@ -1,7 +1,11 @@
 /**
  * Muthu Browser — Tab Content Preload Script
  *
- * Runs inside web page frames in an isolated context.
+ * Runs inside web page frames in a sandboxed, context-isolated preload context.
+ * Security boundary: Does NOT expose IPC callers or privileged external-browser actions
+ * to webpage frames. External authentication handoff is rendered exclusively in the
+ * trusted Muthu Browser toolbar UI and authorized via sender verification.
+ *
  * Responsibilities:
  * - Content-level ad blocking, styling, and video player enhancements
  */
@@ -50,7 +54,7 @@ if (window.location.hostname.includes('youtube.com')) {
       style.id = 'muthu-yt-adblock';
       style.textContent = YOUTUBE_AD_CSS;
       (document.head || document.documentElement).appendChild(style);
-    } catch (e) {}
+    } catch {}
   };
 
   if (document.readyState === 'loading') {
@@ -136,81 +140,6 @@ if (window.location.hostname.includes('youtube.com')) {
       if (document.body) {
         observer.observe(document.body, { childList: true, subtree: true });
       }
-    });
-  }
-}
-
-// ─── Google Sign-In Embedded Rejection Assistance (RFC 8252) ───
-// Injects a Trusted-Types-safe assistive handoff banner when Google rejects embedded sign-in
-if (window.location.hostname.includes('accounts.google.com')) {
-  const showHandoffBanner = () => {
-    try {
-      if (document.getElementById('muthu-google-signin-helper')) return;
-
-      const isRejected =
-        window.location.pathname.includes('/rejected') ||
-        window.location.href.includes('rejected') ||
-        document.title.toLowerCase().includes("couldn't sign you in") ||
-        (document.body && document.body.innerText && (
-          document.body.innerText.includes("Couldn't sign you in") ||
-          document.body.innerText.includes("may not be secure")
-        ));
-
-      if (!isRejected) return;
-
-      // Construct using pure DOM methods to strictly adhere to W3C Trusted Types
-      const banner = document.createElement('div');
-      banner.id = 'muthu-google-signin-helper';
-      banner.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#1a73e8;color:#ffffff;padding:12px 20px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:13.5px;display:flex;align-items:center;justify-content:space-between;box-shadow:0 3px 12px rgba(0,0,0,0.35);';
-
-      const textWrapper = document.createElement('div');
-      textWrapper.style.cssText = 'display:flex;align-items:center;gap:10px;font-weight:500;';
-      const text = document.createElement('span');
-      text.textContent = 'Google Sign-In Protected: Google restricts web authentication inside embedded applications (RFC 8252).';
-      textWrapper.appendChild(text);
-
-      const btnWrapper = document.createElement('div');
-      btnWrapper.style.cssText = 'display:flex;align-items:center;gap:10px;';
-
-      const btn = document.createElement('a');
-      btn.textContent = 'Open in Default Browser';
-      btn.href = 'muthu-action://open-default-browser?url=' + encodeURIComponent(window.location.href);
-      btn.style.cssText = 'background:#ffffff;color:#1a73e8;font-weight:600;padding:6px 14px;border-radius:4px;text-decoration:none;cursor:pointer;display:inline-block;box-shadow:0 1px 3px rgba(0,0,0,0.2);';
-
-      const closeBtn = document.createElement('button');
-      closeBtn.textContent = '×';
-      closeBtn.style.cssText = 'background:transparent;border:none;color:#ffffff;font-size:20px;cursor:pointer;line-height:1;padding:0 6px;';
-      closeBtn.onclick = () => banner.remove();
-
-      btnWrapper.appendChild(btn);
-      btnWrapper.appendChild(closeBtn);
-
-      banner.appendChild(textWrapper);
-      banner.appendChild(btnWrapper);
-
-      const container = document.body || document.documentElement;
-      if (container) {
-        container.prepend(banner);
-      }
-    } catch { /* ignore DOM errors */ }
-  };
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', showHandoffBanner);
-  } else {
-    showHandoffBanner();
-  }
-  window.addEventListener('load', showHandoffBanner);
-
-  // Observe DOM changes in case Google renders the rejection card dynamically
-  const googleObserver = new MutationObserver(() => {
-    showHandoffBanner();
-  });
-  if (document.body) {
-    googleObserver.observe(document.body, { childList: true, subtree: true });
-  } else {
-    document.addEventListener('DOMContentLoaded', () => {
-      if (document.body) googleObserver.observe(document.body, { childList: true, subtree: true });
     });
   }
 }

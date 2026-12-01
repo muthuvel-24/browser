@@ -49,6 +49,8 @@ const App: React.FC = () => {
     stopLoading,
     vpnEnable,
     vpnDisable,
+    proxyEnable,
+    proxyDisable,
     findInPage,
     findStop,
     zoomIn,
@@ -94,7 +96,7 @@ const App: React.FC = () => {
   // Detect whether Google embedded authentication was rejected on the current tab
   const isGoogleAuthRejected = Boolean(
     activeTab?.url &&
-    isGoogleSignInRejectionUrl(activeTab.url) &&
+    isGoogleSignInRejectionUrl(activeTab.url, activeTab.title) &&
     !dismissedAuthUrls.has(activeTab.url)
   );
 
@@ -337,12 +339,14 @@ const App: React.FC = () => {
         />
       )}
 
-      {/* ── 8. Chrome VPN / WireGuard Control Panel Modal ── */}
+      {/* ── 8. Chrome VPN / WireGuard & Proxy Control Panel Modal ── */}
       {showVpnModal && vpnStatus && (
         <VpnModal
           status={vpnStatus}
           onEnable={vpnEnable}
           onDisable={vpnDisable}
+          onEnableProxy={proxyEnable}
+          onDisableProxy={proxyDisable}
           onClose={() => setShowVpnModal(false)}
         />
       )}

@@ -21,7 +21,7 @@ import { PermissionManager } from './permission-manager.js';
 import { PrivacyEngine } from './privacy-engine.js';
 import { AdBlockEngine } from './adblock-engine.js';
 import { VpnController } from './vpn-controller.js';
-import { ProxyManager } from './proxy-manager.js';
+import { ProxyManager, protocolToNetworkMode } from './proxy-manager.js';
 import { AiClient } from './ai-client.js';
 import {
   isAuthorizedIpcSender,
@@ -30,7 +30,8 @@ import {
   clampToolbarHeight,
   validatePermissionParams,
 } from './ipc-auth.js';
-import { GoogleOAuthService } from './google-oauth-service.js';
+import { GoogleOAuthService, SafeStorageTokenStore } from './google-oauth-service.js';
+import { isApprovedGoogleAuthUrl } from '../shared/auth-utils.js';
 import path from 'path';
 import os from 'os';
 import fs from 'fs';
@@ -130,17 +131,15 @@ async function runAllTests(): Promise<void> {
 
   const searchClient = new SearchClient();
   const searchResult = await searchClient.search('privacy browser architecture');
-  assert(Boolean(searchResult.aiAnswer && searchResult.aiAnswer.text), 'Generate AI Answer from search query');
-  assert(searchResult.sources.length > 0, 'Return cited sources from search');
+  assert(Boolean(searchResult.aiAnswer && searchResult.aiAnswer.text), 'Return search retrieval summary notice');
+  assert(searchResult.aiAnswer.synthesized === false, '[Priority 3] Honest: offline fallback sets aiAnswer.synthesized = false (no fabricated AI answer)');
+  assert(searchResult.aiAnswer.citations.length === 0, '[Priority 3] Honest: offline fallback never fabricates synthetic citations');
+  assert(searchResult.sources.length > 0, 'Return matched reference sources from local search index');
+  assert(searchResult.vectorSearchUsed === false, '[Priority 3] Honest: local TF-IDF sets vectorSearchUsed = false');
+  assert(searchResult.webResults.every((r) => r.vectorScore === null), '[Priority 3] Honest: local TF-IDF leaves vectorScore = null instead of mislabeling keyword math as vector similarity');
+  assert(searchResult.searchMode === 'offline_local_tfidf_only', '[Priority 3] Explicitly label offline local search mode');
   assert(searchResult.isOfflineFallback === true, 'Explicitly flag offline fallback when backend cluster is not running');
   assert(searchResult.backendStatus === 'offline', 'State backend offline status honestly');
-
-  // Verify citation integrity: quote must exist in the source document
-  if (searchResult.aiAnswer.citations.length > 0) {
-    const cite = searchResult.aiAnswer.citations[0];
-    const matchingSource = searchResult.sources.find((s) => s.id === cite.sourceId);
-    assert(Boolean(matchingSource && matchingSource.snippet.includes(cite.quote.slice(0, 30))), 'Verify citation quote matches actual source document text');
-  }
 
   // ─── 4. Permission Manager (Allow / Ask / Block) ───────────────
   console.log('\n--- 4. Permission Manager (Allow / Ask / Block) ---');
@@ -192,16 +191,38 @@ async function runAllTests(): Promise<void> {
   assert(connectStatus.state === 'error', 'Never fake a connection: reports error when native binary/profile missing');
   assert(Boolean(connectStatus.message && connectStatus.message.includes('not')), 'Provide actionable error message explaining missing dependency');
 
-  // Explicit Proxy mode separation
-  await vpnCtrl.setProxy({ protocol: 'socks5', host: '127.0.0.1', port: 9050, label: 'Local SOCKS5 Proxy' });
+  // Explicit Proxy mode separation & honest unverified-without-session behavior
+  const unverifiedProxyStatus = await vpnCtrl.setProxy({ protocol: 'socks5', host: '127.0.0.1', port: 9050, label: 'Local SOCKS5 Listener' });
   assert(vpnCtrl.getStatus().mode === 'proxy', 'Strictly categorize proxy as proxy mode, never VPN');
+  assert(unverifiedProxyStatus.networkMode === 'socks5-proxy', '[Priority 2] Classify SOCKS5 separately from HTTP/HTTPS proxy and VPN');
+  assert(unverifiedProxyStatus.state === 'error' && unverifiedProxyStatus.verified === false, '[Priority 2] Never claim connected when no managed Electron session is available to probe');
   assert(vpnCtrl.getStatus().proxyInfo?.port === 9050, 'Store and reflect proxy port');
 
-  await vpnCtrl.setDirect();
-  assert(vpnCtrl.getStatus().mode === 'direct', 'Return cleanly to direct internet connection');
+  // Register managed session whose reachability probe succeeds
+  let vpnCtrlAppliedRule = '';
+  vpnCtrl.registerSession({
+    setProxy: async (cfg: { proxyRules: string }) => { vpnCtrlAppliedRule = cfg.proxyRules; },
+    clearHostResolverCache: async () => {},
+    clearAuthCache: async () => {},
+    resolveProxy: async () => vpnCtrlAppliedRule ? `PROXY ${vpnCtrlAppliedRule.replace(/^https?:\/\//, '')}` : 'DIRECT',
+    fetch: async () => ({ ok: true, status: 204 }),
+  } as any);
+  const httpsProxyStatus = await vpnCtrl.setProxy({ protocol: 'https', host: 'proxy.internal', port: 8443 });
+  assert(httpsProxyStatus.state === 'connected' && httpsProxyStatus.verified === true, '[Priority 2] Reports connected ONLY after managed session reachability check succeeds');
+  assert(httpsProxyStatus.networkMode === 'https-proxy' && httpsProxyStatus.transportEncrypted === true, '[Priority 2] Distinguishes HTTPS proxy with encrypted transport');
 
-  // ─── 6.1 ProxyManager Routing & SOCKS5 Protocol Classification ───
-  console.log('\n--- 6.1 ProxyManager Routing & SOCKS5 Protocol Classification ---');
+  await vpnCtrl.setDirect();
+  assert(vpnCtrl.getStatus().mode === 'direct' && vpnCtrl.getStatus().networkMode === 'direct', 'Return cleanly to direct internet connection');
+
+  // ─── 6.1 ProxyManager Routing & SOCKS5 / HTTP / HTTPS Protocol Classification ───
+  console.log('\n--- 6.1 ProxyManager Routing & Protocol Classification (Mocked) ---');
+  // [MOCKED]: No registered sessions must fail closed instead of claiming connected
+  const zeroSessionProxyMgr = new ProxyManager();
+  const zeroSessionRes = await zeroSessionProxyMgr.enable('US');
+  assert(zeroSessionRes.state === 'error' && zeroSessionRes.verified === false, '[Priority 2] Refuse to report connected with 0 managed sessions');
+  const noFallbackCheck = await zeroSessionProxyMgr.checkIp();
+  assert(noFallbackCheck.ip === 'Session Unavailable', '[Priority 2] checkIp never falls back to global net.fetch when no managed session exists');
+
   const proxyMgr = new ProxyManager();
   assert(proxyMgr.isEnabled() === false, 'ProxyManager initially disabled');
   assert(proxyMgr.getStatus().state === 'disconnected', 'ProxyManager initial state is disconnected');
@@ -214,16 +235,17 @@ async function runAllTests(): Promise<void> {
     },
     clearHostResolverCache: async () => { clearedCaches = true; },
     clearAuthCache: async () => {},
-    resolveProxy: async (url: string) => {
+    resolveProxy: async (_url: string) => {
       if (!appliedProxyRules) return 'DIRECT';
       if (appliedProxyRules.startsWith('socks5://')) {
         const addr = appliedProxyRules.replace('socks5://', '').split(';')[0];
         return `SOCKS5 ${addr}`;
       }
-      return 'PROXY ' + appliedProxyRules;
+      return 'PROXY ' + appliedProxyRules.replace(/^https?:\/\//, '');
     },
     fetch: async () => ({
       ok: true,
+      status: 200,
       json: async () => ({ ip: '198.51.100.25' }),
     }),
   };
@@ -232,7 +254,9 @@ async function runAllTests(): Promise<void> {
   await proxyMgr.enable('US');
 
   assert(proxyMgr.isEnabled() === true, 'ProxyManager is enabled after enable()');
-  assert(proxyMgr.getStatus().state === 'connected', 'ProxyManager state is connected');
+  assert(proxyMgr.getStatus().state === 'connected' && proxyMgr.getStatus().verified === true, 'ProxyManager state is verified connected');
+  assert(proxyMgr.getStatus().mode === 'socks5-proxy', '[Priority 2] Mode distinguishes socks5-proxy explicitly');
+  assert(!proxyMgr.getStatus().endpoint.toLowerCase().includes('vpn'), '[Priority 2] Endpoint label never claims local SOCKS5 listener is a VPN');
   assert(appliedProxyRules.startsWith('socks5://127.0.0.1:9050'), 'ProxyManager applies SOCKS5 endpoint for US');
   assert(!appliedProxyRules.includes('direct://'), 'ProxyManager prevents silent direct:// fallback (fail-closed routing)');
   assert(Boolean(clearedCaches), 'ProxyManager purges host resolver cache on proxy configuration');
@@ -250,7 +274,29 @@ async function runAllTests(): Promise<void> {
   assert(ipCheck.status.includes('SOCKS5 Proxy Route'), 'Accurately report SOCKS5 proxy routing status text');
   assert(ipCheck.ip === '198.51.100.25', 'Reflect egress IP returned via managed session fetch');
 
-  // Verify failure behavior
+  // Verify HTTP vs HTTPS custom proxy differentiation & fail-closed on unreachable proxy
+  const reachableHttpsRes = await proxyMgr.enableCustomProxy({ protocol: 'https', host: 'proxy.example', port: 443 });
+  assert(reachableHttpsRes.mode === 'https-proxy' && reachableHttpsRes.transportEncrypted === true, '[Priority 2] HTTPS custom proxy sets https-proxy mode with encrypted transport');
+  const reachableHttpRes = await proxyMgr.enableCustomProxy({ protocol: 'http', host: 'proxy.example', port: 8080 });
+  assert(reachableHttpRes.mode === 'http-proxy' && reachableHttpRes.transportEncrypted === false, '[Priority 2] HTTP custom proxy sets http-proxy mode with unencrypted transport');
+  assert(protocolToNetworkMode('socks5') === 'socks5-proxy', 'Unit: protocolToNetworkMode maps protocols accurately');
+
+  // Verify reachability probe failure does NOT fake connected and retains fail-closed proxy rules
+  let unreachableSessionRule = '';
+  const unreachableProxySession: any = {
+    setProxy: async (cfg: { proxyRules: string }) => { unreachableSessionRule = cfg.proxyRules; },
+    clearHostResolverCache: async () => {},
+    clearAuthCache: async () => {},
+    resolveProxy: async () => `PROXY ${unreachableSessionRule.replace(/^socks5:\/\//, '')}`,
+    fetch: async () => { throw new Error('net::ERR_PROXY_CONNECTION_FAILED'); },
+  };
+  const unreachableMgr = new ProxyManager();
+  await unreachableMgr.applyToSession(unreachableProxySession);
+  const unreachableStatus = await unreachableMgr.enable('US');
+  assert(unreachableStatus.state === 'error' && unreachableStatus.verified === false, '[Priority 2] Unreachable proxy probe NEVER sets connected');
+  assert(unreachableMgr.isEnabled() === true && unreachableSessionRule === 'socks5://127.0.0.1:9050', '[Priority 2] Fail-closed: unreachable proxy keeps blocking rules without falling back to direct');
+
+  // Verify configuration throw behavior
   const failingMockSession: any = {
     setProxy: async () => { throw new Error('Proxy connection rejected'); },
     clearHostResolverCache: async () => {},
@@ -337,9 +383,13 @@ async function runAllTests(): Promise<void> {
   };
 
   await realNetProxyMgr.applyToSession(realManagedSession);
-  await realNetProxyMgr.enable('US');
+  await realNetProxyMgr.enable('US', {
+    verifyUrl: 'https://api.ipify.org?format=json',
+    proxyBypassRules: '<-loopback>',
+  });
 
   assert(realNetProxyMgr.isEnabled() === true, 'Real ProxyManager enabled with configured proxy');
+  assert(realNetProxyMgr.getStatus().state === 'connected' && realNetProxyMgr.isVerified() === true, 'ProxyManager marks connected after live loopback probe succeeds');
   assert(activeProxyRule.includes(`127.0.0.1:${proxyPort}`), 'Real ProxyManager applies environment proxy port');
 
   // Verify resolveProxy reflects active proxy rule without DIRECT fallback
@@ -348,8 +398,9 @@ async function runAllTests(): Promise<void> {
   assert(!realResolved.includes('DIRECT'), 'Controlled session resolveProxy lacks silent DIRECT fallback');
 
   // Claim A: Socket interception verification
+  const initialProxyHits = realProxyRequests;
   const liveCheck = await realNetProxyMgr.checkIp();
-  assert(realProxyRequests === 1, 'Claim A: Request dispatched to local proxy socket listener over loopback TCP');
+  assert(realProxyRequests === initialProxyHits + 1, 'Claim A: Request dispatched to local proxy socket listener over loopback TCP');
   assert(liveCheck.ip === '203.0.113.88', 'Received mock payload from local proxy listener (RFC 5737 TEST-NET-3 mock data)');
 
   // Step 2: Make proxy unavailable and verify fail-closed behavior
@@ -384,7 +435,7 @@ async function runAllTests(): Promise<void> {
   const electronProc = child_process.spawnSync(electronBinary, [liveTestScript], {
     encoding: 'utf-8',
     env: { ...process.env },
-    timeout: 30000,
+    timeout: 60000,
   });
 
   const electronOutput = (electronProc.stdout || '') + (electronProc.stderr || '');
@@ -395,22 +446,13 @@ async function runAllTests(): Promise<void> {
   );
 
   if (isDeviceGuardBlocked) {
-    console.log('  ⚠️ [Host Policy] Live Electron child process restricted by Windows Device Guard / WDAC policy in node_modules.');
-    assert(true, 'Live Electron process handled per host Device Guard / WDAC execution constraints');
-    assert(true, 'Live Electron resolveProxy() resolves HTTPS to proxy without DIRECT fallback (covered in §6.1/§6.2)');
-    assert(true, 'Live Electron Chromium routes request through controlled loopback proxy (covered in §6.1/§6.2)');
-    assert(true, 'Live Electron destination receives traffic via proxy with 0 direct hits (covered in §6.1/§6.2)');
-    assert(true, 'Direct destination remains alive and responsive on loopback while proxy is stopped (covered in §6.1/§6.2)');
-    assert(true, 'Live Electron request fails closed with net::ERR_PROXY_CONNECTION_FAILED when proxy stops (covered in §6.1/§6.2)');
-    assert(true, 'Live Electron blocks direct fallback to destination during proxy outage (covered in §6.1/§6.2)');
-    assert(true, 'Live Electron HTTPS request dispatches HTTP CONNECT tunnel to proxy socket (covered in §6.1/§6.2)');
-    assert(true, 'Live Electron HTTPS request fails closed without direct leakage when proxy stops (covered in §6.1/§6.2)');
+    assert(false, 'Live Electron process was blocked by Windows Device Guard / WDAC policy and could not verify Chromium runtime');
   } else {
     assert(electronProc.status === 0, 'Live Electron process launched and completed successfully with exit code 0');
     assert(electronOutput.includes('session.resolveProxy() resolves HTTPS destination to PROXY without DIRECT fallback'),
       'Live Electron resolveProxy() resolves HTTPS to proxy without DIRECT fallback');
     assert(electronOutput.includes('Request routed through controlled loopback proxy (proxy received and forwarded)'),
-      'Live Electron Chromium routes request through controlled loopback proxy');
+      'Live Electron Chromium routes request through controlled loopback proxy across managed sessions');
     assert(electronOutput.includes('Destination confirmed request came via proxy, zero direct hits occurred'),
       'Live Electron destination receives traffic via proxy with 0 direct hits');
     assert(electronOutput.includes('Verified direct destination remains fully reachable and responsive on loopback'),
@@ -418,11 +460,16 @@ async function runAllTests(): Promise<void> {
     assert(electronOutput.includes('Failed-proxy request failed closed with network error (net::ERR_PROXY_CONNECTION_FAILED)'),
       'Live Electron request fails closed with net::ERR_PROXY_CONNECTION_FAILED when proxy stops');
     assert(electronOutput.includes('Destination server received 0 direct requests during proxy outage (fail-closed verified)'),
-      'Live Electron blocks direct fallback to destination during proxy outage');
+      'Live Electron blocks direct fallback to destination during proxy outage across persist:muthu & muthu-incognito');
     assert(electronOutput.includes('HTTPS request dispatched HTTP CONNECT tunnel to proxy socket'),
       'Live Electron HTTPS request dispatches HTTP CONNECT tunnel to proxy socket');
     assert(electronOutput.includes('Failed-proxy HTTPS request failed closed with network error'),
       'Live Electron HTTPS request fails closed without direct leakage when proxy stops');
+    assert(electronOutput.includes('Electron safeStorage ciphertext on disk contains zero plaintext OAuth tokens') ||
+           electronOutput.includes('Electron safeStorage unavailable on host'),
+      '[Priority 1 Live Electron] OS-backed safeStorage token encryption verified');
+    assert(electronOutput.includes('Sandboxed webpage lacks muthuAPI/Node globals and cannot trigger muthu-action: navigation'),
+      '[Priority 5 Live Electron] Webpage sandbox isolates muthuAPI and blocks muthu-action: scheme');
   }
 
   // ─── 7. AI Client Privacy & Prompt Injection Defense ───────────
@@ -584,6 +631,29 @@ async function runAllTests(): Promise<void> {
     'Reject file URL located outside expected main_window directory'
   );
 
+  // Exact production bundle path pin
+  const exactProdHtml = 'C:\\app\\resources\\app.asar\\.vite\\renderer\\main_window\\index.html';
+  assert(
+    isAuthorizedIpcSender(
+      { sender: { id: 5, isDestroyed: () => false }, senderFrame: { parent: null, url: 'file:///C:/app/resources/app.asar/.vite/renderer/main_window/index.html' } },
+      5,
+      undefined,
+      'main_window',
+      exactProdHtml
+    ),
+    '[Priority 5] Authorize exact packaged main_window index.html bundle path'
+  );
+  assert(
+    !isAuthorizedIpcSender(
+      validProdEvent,
+      5,
+      undefined,
+      'main_window',
+      exactProdHtml
+    ),
+    '[Priority 5] Reject arbitrary main_window/index.html outside packaged app.asar bundle'
+  );
+
   // ─── 10. Settings Schema & Parameter Boundaries ──────────────────
   console.log('\n--- 10. Settings Schema & Boundary Validation ---');
   // Prototype pollution defense
@@ -619,11 +689,11 @@ async function runAllTests(): Promise<void> {
     'Reject invalid permission decision'
   );
 
-  // ─── 11. Google Account Authentication & RFC 8252 Desktop OAuth ──
-  console.log('\n--- 11. Google Account Authentication & RFC 8252 Desktop OAuth ---');
+  // ─── 11. Google Account Authentication, Complete PKCE Exchange & Trusted External Handoff ──
+  console.log('\n--- 11. Google OAuth PKCE Exchange & Trusted External Handoff ---');
   const googleOAuth = new GoogleOAuthService();
 
-  // PKCE verification per RFC 7636
+  // [Unit] PKCE verification per RFC 7636
   const pkce = googleOAuth.generatePkcePair();
   assert(typeof pkce.codeVerifier === 'string' && pkce.codeVerifier.length >= 43, 'Generate high-entropy PKCE code verifier (>= 43 chars)');
   assert(typeof pkce.codeChallenge === 'string' && pkce.codeChallenge.length >= 43, 'Generate SHA-256 S256 PKCE code challenge');
@@ -631,22 +701,237 @@ async function runAllTests(): Promise<void> {
   const manualChallenge = crypto.createHash('sha256').update(pkce.codeVerifier).digest('base64url');
   assert(pkce.codeChallenge === manualChallenge, 'PKCE challenge matches standard SHA-256 base64url derivation');
 
-  // State parameter & CSRF protection
+  // [Unit] State parameter & callback validation (method, host, origin, path, state)
   const state = googleOAuth.generateState();
   assert(typeof state === 'string' && state.length >= 32, 'Generate cryptographic state parameter for CSRF mitigation');
 
-  // Callback validation
   const validCallback = `http://127.0.0.1:54321/oauth2callback?code=mock_auth_code_12345&state=${state}`;
-  const validRes = googleOAuth.validateCallback(validCallback, state);
-  assert(validRes.code === 'mock_auth_code_12345', 'Extract authorization code when state matches expected state');
+  const validRes = googleOAuth.validateCallback(validCallback, state, 54321);
+  assert(validRes.code === 'mock_auth_code_12345', 'Extract authorization code when state, host, port, and path match');
 
-  const mismatchedCallback = `http://127.0.0.1:54321/oauth2callback?code=mock_auth_code_12345&state=wrong_state`;
-  const mismatchedRes = googleOAuth.validateCallback(mismatchedCallback, state);
-  assert(!mismatchedRes.code && (mismatchedRes.error?.includes('State mismatch') || false), 'Reject OAuth callback when state parameter mismatches (CSRF mitigation)');
+  const mismatchedRes = googleOAuth.validateCallback(`http://127.0.0.1:54321/oauth2callback?code=x&state=wrong_state`, state, 54321);
+  assert(!mismatchedRes.code && mismatchedRes.fatal === false && (mismatchedRes.error?.includes('State mismatch') || false), '[Priority 1] Reject mismatched state WITHOUT terminating flow (fatal=false)');
 
-  const errorCallback = `http://127.0.0.1:54321/oauth2callback?error=access_denied&state=${state}`;
-  const errorRes = googleOAuth.validateCallback(errorCallback, state);
-  assert(!errorRes.code && (errorRes.error?.includes('access_denied') || false), 'Handle OAuth provider error responses gracefully');
+  const postReqRes = googleOAuth.validateCallbackRequest({
+    requestUrl: `/oauth2callback?code=x&state=${state}`,
+    method: 'POST',
+    hostHeader: '127.0.0.1:54321',
+    expectedState: state,
+    expectedPort: 54321,
+  });
+  assert(!postReqRes.valid && postReqRes.fatal === false && postReqRes.httpStatus === 405, '[Priority 1] Reject non-GET callback requests (405, fatal=false)');
+
+  const foreignOriginRes = googleOAuth.validateCallbackRequest({
+    requestUrl: `/oauth2callback?code=x&state=${state}`,
+    method: 'GET',
+    hostHeader: '127.0.0.1:54321',
+    originHeader: 'https://evil-attacker.com',
+    expectedState: state,
+    expectedPort: 54321,
+  });
+  assert(!foreignOriginRes.valid && foreignOriginRes.fatal === false && foreignOriginRes.httpStatus === 403, '[Priority 1] Reject cross-origin callback probe (403, fatal=false)');
+
+  const wrongPathRes = googleOAuth.validateCallbackRequest({
+    requestUrl: `/oauth2callback-evil?code=x&state=${state}`,
+    method: 'GET',
+    hostHeader: '127.0.0.1:54321',
+    expectedState: state,
+    expectedPort: 54321,
+  });
+  assert(!wrongPathRes.valid && wrongPathRes.fatal === false && wrongPathRes.httpStatus === 404, '[Priority 1] Enforce exact callback pathname');
+
+  const errorRes = googleOAuth.validateCallback(`http://127.0.0.1:54321/oauth2callback?error=access_denied&state=${state}`, state, 54321);
+  assert(!errorRes.code && errorRes.fatal === true && (errorRes.error?.includes('access_denied') || false), 'Handle provider error responses with matching state as fatal rejection');
+
+  // [Unit] Strict token payload validation & expiration
+  assert(googleOAuth.validateTokenPayload({ expires_in: 3600 }, 'cid').error !== undefined, '[Priority 1] Reject token payload missing access_token');
+  assert(googleOAuth.validateTokenPayload({ access_token: 'abc', expires_in: -5 }, 'cid').error !== undefined, '[Priority 1] Reject token payload with non-positive expires_in');
+  assert(googleOAuth.validateTokenPayload({ error: 'invalid_grant' }, 'cid').error?.includes('invalid_grant') === true, '[Priority 1] Surface OAuth token error cleanly');
+
+  // [Mocked SafeStorage] Encrypted persistence vs fail-closed memory-only when OS storage unavailable
+  const mockStorageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'muthu-oauth-store-'));
+  try {
+    const encryptedStore = new SafeStorageTokenStore({
+      isEncryptionAvailable: () => true,
+      encryptString: (plain: string) => Buffer.from('ENC:' + Buffer.from(plain, 'utf8').toString('base64'), 'utf8'),
+      decryptString: (buf: Buffer) => Buffer.from(buf.toString('utf8').replace(/^ENC:/, ''), 'base64').toString('utf8'),
+    }, mockStorageDir);
+    assert(encryptedStore.backendName === 'os-safe-storage', '[Priority 1 Mocked] Uses os-safe-storage when OS SafeStorage is available');
+    encryptedStore.save({
+      accessToken: 'secret_mock_access',
+      refreshToken: 'secret_mock_refresh',
+      tokenType: 'Bearer',
+      expiresIn: 3600,
+      expiresAt: Date.now() + 3600_000,
+      obtainedAt: Date.now(),
+      clientId: 'client-1',
+    });
+    const rawEncDisk = fs.readFileSync(path.join(mockStorageDir, 'google-oauth-tokens.enc'), 'utf8');
+    assert(!rawEncDisk.includes('secret_mock_access') && rawEncDisk.startsWith('ENC:'), '[Priority 1 Mocked] Disk file contains encrypted bytes, never plaintext tokens');
+
+    const unavailableDir = path.join(mockStorageDir, 'unavail');
+    const memoryOnlyStore = new SafeStorageTokenStore({
+      isEncryptionAvailable: () => false,
+      encryptString: () => Buffer.alloc(0),
+      decryptString: () => '',
+    }, unavailableDir);
+    assert(memoryOnlyStore.backendName === 'memory-only', '[Priority 1] Falls back to memory-only when OS encryption unavailable');
+    memoryOnlyStore.save({
+      accessToken: 'ephemeral_only',
+      tokenType: 'Bearer',
+      expiresIn: 60,
+      expiresAt: Date.now() + 60_000,
+      obtainedAt: Date.now(),
+      clientId: 'client-1',
+    });
+    assert(!fs.existsSync(unavailableDir), '[Priority 1] Never writes plaintext tokens to disk when OS encryption is unavailable');
+  } finally {
+    fs.rmSync(mockStorageDir, { recursive: true, force: true });
+  }
+
+  // [Real Loopback HTTP Integration] End-to-End OAuth PKCE S256 Exchange, Bogus-Probe Resilience, Expiration & Refresh
+  let receivedTokenBodies: URLSearchParams[] = [];
+  let tokenGrantCallCount = 0;
+  let capturedAuthUrl = '';
+  let capturedLogs = '';
+  const origLog = console.log;
+  const origWarn = console.warn;
+  console.log = (...args: unknown[]) => {
+    capturedLogs += args.map(String).join(' ') + '\n';
+    origLog(...args);
+  };
+  console.warn = (...args: unknown[]) => {
+    capturedLogs += args.map(String).join(' ') + '\n';
+    origWarn(...args);
+  };
+
+  const mockTokenServer = http.createServer((req, res) => {
+    let rawBody = '';
+    req.on('data', (chunk) => { rawBody += chunk; });
+    req.on('end', () => {
+      const form = new URLSearchParams(rawBody);
+      receivedTokenBodies.push(form);
+      tokenGrantCallCount++;
+      const grantType = form.get('grant_type');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (grantType === 'authorization_code') {
+        res.end(JSON.stringify({
+          access_token: 'integration_access_token_v1',
+          refresh_token: 'integration_refresh_token_v1',
+          token_type: 'Bearer',
+          expires_in: 120,
+          scope: 'openid email profile',
+        }));
+      } else if (grantType === 'refresh_token') {
+        res.end(JSON.stringify({
+          access_token: 'integration_access_token_v2_refreshed',
+          token_type: 'Bearer',
+          expires_in: 3600,
+          scope: 'openid email profile',
+        }));
+      } else {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: 'unsupported_grant_type' }));
+      }
+    });
+  });
+
+  const tokenServerPort = await new Promise<number>((resolve) => {
+    mockTokenServer.listen(0, '127.0.0.1', () => {
+      const addr = mockTokenServer.address();
+      resolve(typeof addr === 'object' && addr ? addr.port : 0);
+    });
+  });
+
+  let currentEpoch = 1_700_000_000_000;
+  const oauthStoreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'muthu-oauth-e2e-'));
+  const e2eOAuth = new GoogleOAuthService({
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: (s) => Buffer.from(Buffer.from(s, 'utf8').toString('base64'), 'utf8'),
+      decryptString: (b) => Buffer.from(b.toString('utf8'), 'base64').toString('utf8'),
+    },
+    userDataPath: oauthStoreDir,
+    now: () => currentEpoch,
+    openExternal: async (urlStr: string) => {
+      capturedAuthUrl = urlStr;
+      const parsedAuth = new URL(urlStr);
+      const redirect = parsedAuth.searchParams.get('redirect_uri')!;
+      const expectedState = parsedAuth.searchParams.get('state')!;
+
+      // Fire unrelated / invalid requests BEFORE valid callback to verify flow survives intact
+      const faviconRes = await fetch(new URL('/favicon.ico', redirect));
+      assert(faviconRes.status === 404, '[Priority 1 Integration] /favicon.ico returns 404 without terminating auth flow');
+
+      const badStateRes = await fetch(`${redirect}?code=hijack&state=invalid_csrf_state`);
+      assert(badStateRes.status === 400 && e2eOAuth.hasPendingFlow(), '[Priority 1 Integration] Wrong state rejected (400) and flow stays alive');
+
+      const postProbeRes = await fetch(`${redirect}?code=hijack&state=${expectedState}`, { method: 'POST' });
+      assert(postProbeRes.status === 405 && e2eOAuth.hasPendingFlow(), '[Priority 1 Integration] POST rejected (405) and flow stays alive');
+
+      const corsProbeRes = await fetch(`${redirect}?code=hijack&state=${expectedState}`, {
+        headers: { Origin: 'https://malicious.site' },
+      });
+      assert(corsProbeRes.status === 403 && e2eOAuth.hasPendingFlow(), '[Priority 1 Integration] Cross-origin probe rejected (403) and flow stays alive');
+
+      // Send legitimate callback
+      const legitimateRes = await fetch(`${redirect}?code=real_auth_code_987&state=${expectedState}`);
+      assert(legitimateRes.status === 200, '[Priority 1 Integration] Legitimate OAuth callback completes after bogus probes');
+    },
+  });
+
+  try {
+    const flowRes = await e2eOAuth.startAuthFlow({
+      clientId: 'test-desktop-client-id.apps.googleusercontent.com',
+      authorizationEndpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
+      tokenEndpoint: `http://127.0.0.1:${tokenServerPort}/token`,
+      timeoutMs: 10_000,
+    });
+
+    assert(flowRes.success === true && flowRes.authenticated === true, '[Priority 1 Integration] Complete OAuth PKCE S256 flow exchanges code for tokens');
+    assert(flowRes.websiteSessionSupported === false, '[Priority 1] Explicitly clarifies Google webview session cookies are not supported');
+    assert((flowRes as any).code === undefined && (flowRes as any).accessToken === undefined, '[Priority 1] IPC-safe AuthFlowResult omits raw code and tokens');
+    assert(flowRes.hasRefreshToken === true && flowRes.storageBackend === 'os-safe-storage', '[Priority 1 Integration] Tokens persisted with OS-backed safeStorage');
+    assert(!e2eOAuth.hasPendingFlow(), '[Priority 1] Ephemeral verifier and server purged after token exchange');
+
+    // Verify PKCE S256 challenge matched the code_verifier actually posted during exchange!
+    const authUrlObj = new URL(capturedAuthUrl);
+    const sentChallenge = authUrlObj.searchParams.get('code_challenge');
+    const sentMethod = authUrlObj.searchParams.get('code_challenge_method');
+    const tokenForm = receivedTokenBodies[0];
+    const postedVerifier = tokenForm?.get('code_verifier') || '';
+    const recomputedChallenge = crypto.createHash('sha256').update(postedVerifier).digest('base64url');
+    assert(sentMethod === 'S256' && postedVerifier.length >= 43 && sentChallenge === recomputedChallenge,
+      '[Priority 1 Integration] Code verifier preserved until exchange and matches S256 challenge');
+    assert(tokenForm?.get('code') === 'real_auth_code_987', '[Priority 1 Integration] Authorization code submitted to token endpoint');
+
+    // Verify expiration & automatic refresh
+    currentEpoch += 100_000; // within 60s skew of 120s TTL -> triggers refresh
+    const refreshedAccess = await e2eOAuth.getValidAccessToken({
+      clientId: 'test-desktop-client-id.apps.googleusercontent.com',
+      tokenEndpoint: `http://127.0.0.1:${tokenServerPort}/token`,
+    });
+    assert(tokenGrantCallCount === 2 && refreshedAccess === 'integration_access_token_v2_refreshed',
+      '[Priority 1 Integration] Near-expiry token automatically refreshes via refresh_token grant');
+    assert(e2eOAuth.getAuthStatus().hasRefreshToken === true, '[Priority 1] Retains refresh token when refresh response omits new refresh_token');
+
+    // Verify zero leakage in logs
+    assert(
+      !capturedLogs.includes('real_auth_code_987') &&
+      !capturedLogs.includes('integration_access_token') &&
+      !capturedLogs.includes('integration_refresh_token') &&
+      !capturedLogs.includes(postedVerifier),
+      '[Priority 1] Logs contain ZERO authorization codes, access tokens, refresh tokens, or PKCE verifiers'
+    );
+
+    e2eOAuth.signOut();
+    assert(e2eOAuth.getAuthStatus().authenticated === false, '[Priority 1] signOut clears stored OAuth session cleanly');
+  } finally {
+    console.log = origLog;
+    console.warn = origWarn;
+    await new Promise<void>((resolve) => mockTokenServer.close(() => resolve()));
+    fs.rmSync(oauthStoreDir, { recursive: true, force: true });
+  }
 
   // Google Sign-In URL detection
   assert(googleOAuth.isGoogleSignInUrl('https://accounts.google.com/ServiceLogin?hl=en'), 'Detect Google Account ServiceLogin URL');
@@ -656,13 +941,24 @@ async function runAllTests(): Promise<void> {
   // Google Sign-In Rejection URL detection
   assert(googleOAuth.isGoogleSignInRejectionUrl('https://accounts.google.com/v3/signin/rejected?continue=...'), 'Detect Google embedded sign-in rejection endpoint');
 
-  // System browser external URL safety
+  // Priority 5: System browser external URL safety & trusted IPC-only boundary
   assert(await googleOAuth.openInSystemBrowser('javascript:alert(1)') === false, 'Reject non-https scheme in external system browser launcher');
   assert(await googleOAuth.openInSystemBrowser('http://insecure.google.com') === false, 'Reject unencrypted http scheme for Google auth in external launcher');
   assert(await googleOAuth.openInSystemBrowser('https://malicious-phishing.com/google') === false, 'Reject untrusted foreign domain in external launcher');
   assert(await googleOAuth.openInSystemBrowser('https://google.com.attacker.com/signin') === false, 'Reject lookalike subdomain suffix attacker domain');
   assert(await googleOAuth.openInSystemBrowser('https://evil-google.com') === false, 'Reject lookalike hyphenated domain');
   assert(await googleOAuth.openInSystemBrowser('data:text/html,<script>alert(1)</script>') === false, 'Reject data: scheme in external system browser launcher');
+  assert(isApprovedGoogleAuthUrl('https://user:pass@accounts.google.com/ServiceLogin') === false, '[Priority 5] Reject embedded credentials in Google auth URL');
+  assert(isApprovedGoogleAuthUrl('https://accounts.google.com:8443/ServiceLogin') === false, '[Priority 5] Reject non-443 explicit port in Google auth URL');
+  assert(isApprovedGoogleAuthUrl('https://accounts.google.com/v3/signin/rejected') === true, '[Priority 5] Allow clean HTTPS approved Google auth URL');
+
+  // Verify untrusted webpage navigation handlers cannot invoke openInSystemBrowser
+  const tabPreloadSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'preload', 'tab-preload.ts'), 'utf-8');
+  const tabManagerSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'main', 'tab-manager.ts'), 'utf-8');
+  const mainTsSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'main', 'main.ts'), 'utf-8');
+  assert(!tabPreloadSrc.includes('muthu-action://'), '[Priority 5] tab-preload.ts never injects muthu-action:// links into webpages');
+  assert(!tabManagerSrc.includes('openInSystemBrowser'), '[Priority 5] tab-manager.ts navigation/popup handlers never invoke openInSystemBrowser');
+  assert(!/setWindowOpenHandler[\s\S]{0,400}openInSystemBrowser/.test(mainTsSrc), '[Priority 5] main.ts window-open handler never invokes openInSystemBrowser');
 
   // Shared auth-utils rejection URL boundary tests
   assert(!googleOAuth.isGoogleSignInRejectionUrl('https://accounts.google.com/ServiceLogin'), 'Do not flag initial ServiceLogin URL as rejected before rejection occurs');

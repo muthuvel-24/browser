@@ -44,27 +44,47 @@ export interface TabRecord {
 
 // ─── VPN / Proxy Types ──────────────────────────────────────────
 
-/** Available VPN proxy regions */
+/** Available VPN tunnel / proxy regions */
 export type VpnRegion = 'US' | 'EU' | 'Asia';
 
-/** VPN connection state */
+/** Supported proxy transport protocols */
+export type ProxyProtocol = 'http' | 'https' | 'socks5';
+
+/** Explicit network routing classification */
+export type NetworkMode =
+  | 'direct'
+  | 'http-proxy'
+  | 'https-proxy'
+  | 'socks5-proxy'
+  | 'wireguard-vpn'
+  | 'openvpn-vpn';
+
+/** Connection state (never 'connected' unless verified through active session/tunnel) */
 export type VpnConnectionState = 'connected' | 'disconnected' | 'connecting' | 'error';
 
-/** VPN status sent to the renderer */
+/** Network privacy / proxy status sent to the renderer */
 export interface VpnStatus {
   enabled: boolean;
   region: VpnRegion;
   state: VpnConnectionState;
+  /** Explicit routing classification distinguishing direct, HTTP/HTTPS/SOCKS5 proxy, and VPN tunnels */
+  mode?: NetworkMode;
+  /** Active protocol if proxy or tunnel is enabled */
+  protocol?: ProxyProtocol | 'wireguard' | 'openvpn';
+  /** True ONLY after session proxy reachability or native VPN tunnel handshake succeeds */
+  verified?: boolean;
+  /** True when the client-to-hop transport itself is encrypted (HTTPS proxy or VPN tunnel) */
+  transportEncrypted?: boolean;
   /** Display-friendly endpoint address */
   endpoint: string;
-  /** A user-facing explanation when a connection could not be established. */
+  /** User-facing status or error explanation */
   message?: string;
 }
 
 /** Configurable proxy endpoint entry */
 export interface ProxyEndpoint {
   region: VpnRegion;
-  protocol: 'socks5' | 'http' | 'https';
+  protocol: ProxyProtocol;
   host: string;
   port: number;
   label: string;

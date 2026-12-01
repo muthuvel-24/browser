@@ -44,6 +44,8 @@ export const IPC = {
   VPN_GET_STATUS:    'vpn:get-status',
   VPN_CHECK_IP:      'vpn:check-ip',
   VPN_STATUS_CHANGED:'vpn:status-changed', // main → renderer
+  PROXY_ENABLE:      'proxy:enable',
+  PROXY_DISABLE:     'proxy:disable',
 
   // ─── Ad Blocker ───────────────────────────────────────────────
   ADBLOCK_GET_STATS: 'adblock:get-stats',
@@ -93,6 +95,9 @@ export const IPC = {
 
   // ─── Authentication & Identity ─────────────────────────────────
   AUTH_GOOGLE_SIGNIN:    'auth:google-signin',
+  AUTH_GET_STATUS:       'auth:get-status',
+  AUTH_REFRESH_TOKEN:    'auth:refresh-token',
+  AUTH_SIGN_OUT:         'auth:sign-out',
   AUTH_OPEN_EXTERNAL:    'auth:open-external',
 } as const;
 

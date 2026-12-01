@@ -20,7 +20,6 @@ import fs from 'fs';
 import type { TabRecord, TabInfo, TabStatus, FindMatchInfo } from './types';
 import { getSpeedDialHtml } from './speeddial-html';
 import { stripTrackingParams, isAuthOrPopup } from './url-utils';
-import { googleOAuthService } from './google-oauth-service';
 import { IPC } from '../shared/ipc-channels';
 
 /** Height in pixels reserved for the toolbar UI at the top (Tab strip + Omnibox + BookmarksBar) */
@@ -75,7 +74,7 @@ export class TabManager {
 
   constructor(
     window: BaseWindow,
-    private readonly configureSession?: (targetSession: Electron.Session) => void
+    private readonly configureSession?: (targetSession: Electron.Session) => Promise<void> | void
   ) {
     this.window = window;
 
@@ -119,7 +118,7 @@ export class TabManager {
     // Set Chrome User-Agent on session and webContents
     const tabSession = session.fromPartition(partitionName);
     tabSession.setUserAgent(CHROME_UA);
-    this.configureSession?.(tabSession);
+    const sessionReady = Promise.resolve(this.configureSession?.(tabSession));
     view.webContents.setUserAgent(CHROME_UA);
 
     // Create the tab record
@@ -155,8 +154,10 @@ export class TabManager {
       record.title = 'Speed Dial';
     }
 
-    // Navigate to the URL
-    void view.webContents.loadURL(actualUrl).catch((error: Error) => {
+    // Ensure session proxy/security configuration finishes before initial network navigation
+    void sessionReady.then(() =>
+      view.webContents.loadURL(actualUrl)
+    ).catch((error: Error) => {
       this.handleNavigationFailure(tabId, actualUrl, error);
     });
 
@@ -560,7 +561,7 @@ export class TabManager {
     });
 
     view.webContents.setUserAgent(CHROME_UA);
-    this.configureSession?.(session.fromPartition(partitionName));
+    const sessionReady = Promise.resolve(this.configureSession?.(session.fromPartition(partitionName)));
 
     this.views.set(tabId, view);
 
@@ -571,11 +572,13 @@ export class TabManager {
     // Wire up events
     this.attachWebContentsEvents(tabId, view);
 
-    // Load the saved URL
+    // Load the saved URL after session rules are applied
     record.isLoading = true;
     record.status = 'active';
     const actualUrl = record.url === 'speeddial' ? SPEED_DIAL_DATA_URL : record.url;
-    void view.webContents.loadURL(actualUrl).catch((error: Error) => {
+    void sessionReady.then(() =>
+      view.webContents.loadURL(actualUrl)
+    ).catch((error: Error) => {
       this.handleNavigationFailure(tabId, actualUrl, error);
     });
 
@@ -709,16 +712,12 @@ export class TabManager {
       }
     });
 
-    // Keep full Ghostery blocking enabled at the session level while still
-    // removing known tracking parameters from user-triggered navigations.
+    // Keep full privacy/tracker blocking enabled at the session level while preventing
+    // untrusted webpages from invoking privileged browser actions via navigation.
     wc.on('will-navigate', (event, url) => {
-      if (url.startsWith('muthu-action://open-default-browser')) {
+      if (url.startsWith('muthu-action:') || url.startsWith('javascript:') || url.startsWith('vbscript:')) {
         event.preventDefault();
-        try {
-          const parsed = new URL(url);
-          const target = parsed.searchParams.get('url') || 'https://accounts.google.com';
-          void googleOAuthService.openInSystemBrowser(target);
-        } catch { /* ignore invalid action URLs */ }
+        console.warn(`[Security] Blocked untrusted webpage navigation scheme: ${url.split(':')[0]}:`);
         return;
       }
 
@@ -859,12 +858,8 @@ export class TabManager {
         return { action: 'deny' };
       }
 
-      if (url.startsWith('muthu-action://open-default-browser')) {
-        try {
-          const parsed = new URL(url);
-          const target = parsed.searchParams.get('url') || 'https://accounts.google.com';
-          void googleOAuthService.openInSystemBrowser(target);
-        } catch { /* ignore */ }
+      if (url.startsWith('muthu-action:')) {
+        console.warn('[Security] Denied window.open attempt using privileged muthu-action: scheme');
         return { action: 'deny' };
       }
 

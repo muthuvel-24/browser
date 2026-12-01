@@ -35,7 +35,8 @@ export function isAuthorizedIpcSender(
   event: IpcEventLike,
   expectedWebContentsId: number,
   expectedDevServerUrl?: string,
-  expectedProdName?: string
+  expectedProdName?: string,
+  expectedProdHtmlPath?: string
 ): boolean {
   if (!event || !event.sender) return false;
   if (typeof event.sender.isDestroyed === 'function' && event.sender.isDestroyed()) return false;
@@ -64,6 +65,10 @@ export function isAuthorizedIpcSender(
     try {
       const cleanUrl = frameUrl.split('?')[0].split('#')[0];
       const filePath = path.normalize(fileURLToPath(cleanUrl)).toLowerCase();
+      if (expectedProdHtmlPath) {
+        const expectedNormalized = path.normalize(expectedProdHtmlPath).toLowerCase();
+        return filePath === expectedNormalized;
+      }
       const segments = filePath.split(/[/\\]/);
       const fileName = segments[segments.length - 1];
       const parentDir = segments.length >= 2 ? segments[segments.length - 2] : '';

@@ -1,13 +1,11 @@
 /**
  * Muthu Browser — Search Engine Client & Query Understanding
  *
- * Implements the AI-Powered Search Architecture:
- * Address Bar → Query Understanding → Search API → Hybrid Search (BM25 + Semantic)
- * → Ranking / Reranking → AI Answer Generation with Source Attributions.
- *
- * Connects to the standalone Spring Boot + PostgreSQL + pgvector backend (backend/search-service).
- * If the external backend is offline, explicitly flags offline demo mode and calculates
- * genuine mathematical TF-IDF vector similarity over local documents (never fake constants).
+ * Connects to the Spring Boot search backend (`backend/search-service`) when running.
+ * If the backend is offline, executes transparent local TF-IDF keyword matching over
+ * bundled documentation entries — explicitly flagged as offline local matching:
+ * - Never claims hybrid vector search when vector embeddings did not execute.
+ * - Never fabricates AI-generated answers or synthetic citations when no LLM ran.
  */
 
 export interface SearchSource {
@@ -26,6 +24,7 @@ export interface AiSearchResult {
     text: string;
     citations: Array<{ sourceId: string; citationIndex: number; quote: string }>;
     hasSufficientEvidence: boolean;
+    synthesized?: boolean;
   };
   sources: SearchSource[];
   webResults: Array<{
@@ -33,11 +32,16 @@ export interface AiSearchResult {
     url: string;
     snippet: string;
     domain: string;
-    bm25Score: number;
-    vectorScore: number;
+    bm25Score: number | null;
+    vectorScore: number | null;
+    relevanceScore?: number;
     finalRank: number;
   }>;
   relatedQueries: string[];
+  searchMode?: string;
+  rankingStrategy?: string;
+  keywordSearchUsed?: boolean;
+  vectorSearchUsed?: boolean;
   isOfflineFallback?: boolean;
   backendStatus?: 'online' | 'offline';
   backendMessage?: string;
@@ -71,12 +75,11 @@ export class SearchClient {
   }
 
   /**
-   * Execute Hybrid Search & AI Answer Synthesis.
+   * Execute search against the Spring Boot backend, or fall back honestly to local TF-IDF.
    */
   async search(query: string): Promise<AiSearchResult> {
     const trimmed = query.trim();
 
-    // 1. Try querying remote Spring Boot + pgvector backend
     try {
       const res = await fetch(`${this.backendUrl}?q=${encodeURIComponent(trimmed)}`, {
         signal: AbortSignal.timeout(2000),
@@ -88,18 +91,17 @@ export class SearchClient {
         return data;
       }
     } catch {
-      // Backend is offline or not deployed
+      // Backend is offline or unreachable
     }
 
-    // 2. Return explicitly labeled offline mode with genuine TF-IDF vector math
-    return this.executeLocalMathematicalSearch(trimmed);
+    return this.executeLocalKeywordFallback(trimmed);
   }
 
   /**
-   * Genuine TF-IDF term vector similarity calculation over local reference corpus.
-   * Explicitly labeled as offline fallback mode so users are never misled.
+   * Local TF-IDF keyword fallback over bundled reference documents.
+   * Explicitly sets vectorScore = null, synthesized = false, and citations = [].
    */
-  private executeLocalMathematicalSearch(query: string): AiSearchResult {
+  private executeLocalKeywordFallback(query: string): AiSearchResult {
     const qLower = query.toLowerCase();
     const queryTerms = qLower.split(/\s+/).filter((t) => t.length > 1);
 
@@ -138,7 +140,6 @@ export class SearchClient {
       },
     ];
 
-    // Compute Term Frequency (TF) and Inverse Document Frequency (IDF)
     const docCount = CORPUS.length;
     const scoredDocs = CORPUS.map((doc) => {
       const docLower = (doc.title + ' ' + doc.fullText).toLowerCase();
@@ -153,29 +154,21 @@ export class SearchClient {
         if (termFreq > 0) {
           matchedTerms++;
           const tf = termFreq / totalWords;
-          // Count docs containing this term
           const docsWithTerm = CORPUS.filter((d) => (d.title + ' ' + d.fullText).toLowerCase().includes(term)).length;
           const idf = Math.log(1 + docCount / (1 + docsWithTerm));
           tfIdfScore += tf * idf * 10;
         }
       }
 
-      // Keyword BM25 approximation
-      const bm25Score = matchedTerms * 1.5;
-      // Vector cosine similarity approximation normalized between 0.0 and 1.0
-      const vectorScore = Math.min(1.0, tfIdfScore * 2.5);
-      const combinedScore = (bm25Score * 0.4) + (vectorScore * 0.6);
-
+      const keywordScore = Number(Math.min(1.0, (matchedTerms * 0.25) + (tfIdfScore * 0.5)).toFixed(3));
       return {
         ...doc,
-        bm25Score: Number(bm25Score.toFixed(3)),
-        vectorScore: Number(vectorScore.toFixed(3)),
-        combinedScore: Number(combinedScore.toFixed(3)),
+        keywordScore,
         matchedTerms,
       };
     })
-    .filter((d) => d.matchedTerms > 0 || queryTerms.length === 0)
-    .sort((a, b) => b.combinedScore - a.combinedScore);
+      .filter((d) => d.matchedTerms > 0)
+      .sort((a, b) => b.keywordScore - a.keywordScore);
 
     const sources: SearchSource[] = scoredDocs.map((d) => ({
       id: d.id,
@@ -183,7 +176,7 @@ export class SearchClient {
       url: d.url,
       domain: d.domain,
       snippet: d.snippet,
-      score: d.combinedScore,
+      score: d.keywordScore,
     }));
 
     const webResults = scoredDocs.map((d, index) => ({
@@ -191,48 +184,34 @@ export class SearchClient {
       url: d.url,
       snippet: d.snippet,
       domain: d.domain,
-      bm25Score: d.bm25Score,
-      vectorScore: d.vectorScore,
+      bm25Score: d.keywordScore,
+      vectorScore: null,
+      relevanceScore: d.keywordScore,
       finalRank: index + 1,
     }));
 
-    // Evidence-based citations derived directly from matched passages
-    const citations: Array<{ sourceId: string; citationIndex: number; quote: string }> = [];
-    let answerText = '';
-
-    if (sources.length > 0) {
-      answerText = `[Demo Mode] The standalone Spring Boot + pgvector search cluster (http://localhost:8080) is currently offline.\n\nShowing results retrieved from local documentation index for "${query}":\n\n`;
-      sources.slice(0, 2).forEach((src, idx) => {
-        const citeIndex = idx + 1;
-        citations.push({
-          sourceId: src.id,
-          citationIndex: citeIndex,
-          quote: src.snippet,
-        });
-        answerText += `• ${src.snippet} [${citeIndex}]\n`;
-      });
-      answerText += `\nTo connect live vector search and web crawling, run 'mvn spring-boot:run' inside 'backend/search-service'.`;
-    } else {
-      answerText = `No indexed documents matched "${query}". (Spring Boot + pgvector backend is offline).`;
-    }
+    const answerText = sources.length > 0
+      ? `[Offline Keyword Fallback] Search backend (${this.backendUrl}) is unreachable. Matched ${sources.length} local reference document(s) using TF-IDF keyword matching only (no vector embeddings or AI answer synthesis ran).`
+      : `No local reference documents matched "${query}". Search backend (${this.backendUrl}) is offline and no AI answer was generated.`;
 
     return {
       query,
       aiAnswer: {
-        text: answerText.trim(),
-        citations,
-        hasSufficientEvidence: sources.length > 0,
+        text: answerText,
+        citations: [],
+        hasSufficientEvidence: false,
+        synthesized: false,
       },
       sources,
       webResults,
-      relatedQueries: [
-        `${query} architecture`,
-        `${query} documentation`,
-        `${query} configuration`,
-      ],
+      relatedQueries: [],
+      searchMode: 'offline_local_tfidf_only',
+      rankingStrategy: 'Local TF-IDF keyword scoring only (backend & vector search offline)',
+      keywordSearchUsed: true,
+      vectorSearchUsed: false,
       isOfflineFallback: true,
       backendStatus: 'offline',
-      backendMessage: 'Spring Boot + pgvector search cluster (http://localhost:8080) is offline. Displaying local index.',
+      backendMessage: `Search backend (${this.backendUrl}) is offline. Showing local keyword matches only.`,
     };
   }
 }

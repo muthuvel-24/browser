@@ -127,9 +127,19 @@ const muthuAPI = {
     return ipcRenderer.invoke(IPC.VPN_ENABLE, region);
   },
 
-  /** Disable VPN proxy. */
+  /** Disable VPN tunnel / proxy routing. */
   vpnDisable: (): Promise<import('../main/types').VpnStatus> => {
     return ipcRenderer.invoke(IPC.VPN_DISABLE);
+  },
+
+  /** Enable explicit HTTP, HTTPS, or SOCKS5 proxy routing (verified via managed session). */
+  proxyEnable: (config?: { protocol?: 'http' | 'https' | 'socks5'; host?: string; port?: number; region?: import('../main/types').VpnRegion }): Promise<import('../main/types').VpnStatus> => {
+    return ipcRenderer.invoke(IPC.PROXY_ENABLE, config);
+  },
+
+  /** Disable proxy routing and return to direct connection. */
+  proxyDisable: (): Promise<import('../main/types').VpnStatus> => {
+    return ipcRenderer.invoke(IPC.PROXY_DISABLE);
   },
 
   /** Get current VPN status. */
@@ -137,8 +147,8 @@ const muthuAPI = {
     return ipcRenderer.invoke(IPC.VPN_GET_STATUS);
   },
 
-  /** Check external IP and VPN encryption status. */
-  vpnCheckIp: (): Promise<{ ip: string; status: string; encrypted: boolean }> => {
+  /** Check external IP and proxy/tunnel status exclusively via managed session. */
+  vpnCheckIp: (): Promise<{ ip: string; status: string; mode?: string; encrypted: boolean; proxyTransportEncrypted?: boolean; destinationTls?: boolean }> => {
     return ipcRenderer.invoke(IPC.VPN_CHECK_IP);
   },
 
@@ -374,9 +384,24 @@ const muthuAPI = {
 
   // ─── Authentication & Identity ──────────────────────────────
 
-  /** Initiate desktop Google OAuth 2.0 flow using system default browser per RFC 8252. */
-  authGoogleSignIn: (options?: { clientId?: string; scopes?: string[] }): Promise<{ success: boolean; code?: string; error?: string }> => {
+  /** Initiate desktop Google OAuth 2.0 PKCE S256 flow using system default browser per RFC 8252. */
+  authGoogleSignIn: (options?: { clientId?: string; scopes?: string[] }): Promise<import('../main/google-oauth-service').AuthFlowResult> => {
     return ipcRenderer.invoke(IPC.AUTH_GOOGLE_SIGNIN, options);
+  },
+
+  /** Return sanitized OAuth session status metadata (never returns raw tokens). */
+  authGetStatus: (): Promise<import('../main/google-oauth-service').OAuthStatusSummary> => {
+    return ipcRenderer.invoke(IPC.AUTH_GET_STATUS);
+  },
+
+  /** Refresh OAuth access token using persisted OS-encrypted refresh token. */
+  authRefreshToken: (): Promise<import('../main/google-oauth-service').AuthFlowResult> => {
+    return ipcRenderer.invoke(IPC.AUTH_REFRESH_TOKEN);
+  },
+
+  /** Clear stored OAuth credentials from memory and OS-backed encrypted storage. */
+  authSignOut: (): Promise<import('../main/google-oauth-service').OAuthStatusSummary> => {
+    return ipcRenderer.invoke(IPC.AUTH_SIGN_OUT);
   },
 
   /** Safely open an approved Google sign-in/service URL in the default browser. */
