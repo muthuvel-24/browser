@@ -72,15 +72,18 @@ public class HybridSearchService {
             doc.keywordRank = kwRank;
         }
 
-        // 2. Vector retrieval ONLY when embeddings are stored in DB and query embedding is generated
+        // 2. Vector retrieval ONLY when embeddings matching active model & dimension exist
         boolean vectorExecuted = false;
         if (embeddingService != null) {
-            long embeddedCount = documentRepository.countEmbeddedDocuments();
+            String activeModel = embeddingService.getModel();
+            int expectedDims = embeddingService.getExpectedDimensions();
+            long embeddedCount = documentRepository.countMatchingEmbeddedDocuments(activeModel, expectedDims);
             if (embeddedCount > 0) {
                 Optional<float[]> queryVecOpt = embeddingService.generateEmbedding(query);
                 if (queryVecOpt.isPresent()) {
                     String vectorLiteral = EmbeddingService.toPgVectorLiteral(queryVecOpt.get());
-                    List<Object[]> vectorRows = documentRepository.searchVector(vectorLiteral, CANDIDATE_LIMIT);
+                    List<Object[]> vectorRows = documentRepository.searchVector(
+                            vectorLiteral, activeModel, expectedDims, CANDIDATE_LIMIT);
                     vectorExecuted = true;
 
                     int vecRank = 0;

@@ -6,9 +6,10 @@
  */
 
 // ─── Search Engine ──────────────────────────────────────────────
-export type SearchEngine = 'google' | 'bing' | 'duckduckgo' | 'yahoo';
+export type SearchEngine = 'muthu' | 'google' | 'bing' | 'duckduckgo' | 'yahoo';
 
 export const SEARCH_ENGINE_URLS: Record<SearchEngine, string> = {
+  muthu: 'muthu://search?q=',
   google: 'https://www.google.com/search?q=',
   bing: 'https://www.bing.com/search?q=',
   duckduckgo: 'https://duckduckgo.com/?q=',
@@ -97,7 +98,7 @@ export interface BrowserSettings {
 
 export const DEFAULT_SETTINGS: BrowserSettings = {
   // General
-  searchEngine: 'google',
+  searchEngine: 'muthu',
   homepage: 'speeddial',
   startupBehavior: 'newTab',
 

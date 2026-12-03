@@ -10,7 +10,7 @@
  *    site opens inside Muthu Browser — never in an external browser.
  */
 
-import { app, BaseWindow, WebContentsView, ipcMain, session, Menu, shell } from 'electron';
+import { app, BaseWindow, WebContentsView, ipcMain, session, Menu, shell, dialog } from 'electron';
 import type { Session } from 'electron';
 import path from 'path';
 import { TabManager } from './tab-manager';
@@ -206,19 +206,13 @@ async function createMainWindow(): Promise<void> {
 
   // ─── VPN & Tunnel Controller ────────────────────────────────
   vpnController = new VpnController();
-  vpnController.on('status-changed', (status) => {
+  vpnController.on('status-changed', () => {
     if (toolbarView && !toolbarView.webContents.isDestroyed()) {
-      toolbarView.webContents.send(IPC.VPN_STATUS_CHANGED, {
-        enabled: status.state === 'connected',
-        region: 'US',
-        state: status.state,
-        mode: status.networkMode,
-        protocol: status.proxyInfo?.protocol ?? status.tunnelInfo.protocol,
-        verified: status.verified,
-        transportEncrypted: status.transportEncrypted,
-        endpoint: status.tunnelInfo.endpoint || status.selectedLocation,
-        message: status.message,
-      });
+      if (proxyManager?.isEnabled()) {
+        toolbarView.webContents.send(IPC.VPN_STATUS_CHANGED, proxyManager.getStatus());
+      } else {
+        toolbarView.webContents.send(IPC.VPN_STATUS_CHANGED, vpnController.getVpnStatus());
+      }
     }
   });
 
@@ -260,11 +254,19 @@ async function createMainWindow(): Promise<void> {
   await configureTabSession(session.defaultSession);
 
   // ─── Tab Manager ─────────────────────────────────────────────
-  tabManager = new TabManager(mainWindow, configureTabSession);
+  tabManager = new TabManager(mainWindow, configureTabSession, {
+    searchClient,
+    getSearchEngine: () => settingsStore?.get('searchEngine') ?? 'muthu',
+  });
   tabManager.setToolbarView(toolbarView);
   tabManager.onTabsUpdated = (tabs) => {
     if (toolbarView && !toolbarView.webContents.isDestroyed()) {
       toolbarView.webContents.send(IPC.TAB_UPDATED, tabs);
+    }
+  };
+  tabManager.onSearchStateUpdated = (searchState) => {
+    if (toolbarView && !toolbarView.webContents.isDestroyed()) {
+      toolbarView.webContents.send(IPC.SEARCH_STATE_UPDATED, searchState);
     }
   };
 
@@ -289,19 +291,16 @@ async function createMainWindow(): Promise<void> {
   const startup = settingsStore.get('startupBehavior');
   if (startup === 'lastSession') {
     const restored = tabManager.restoreSession();
-    if (!restored) tabManager.createTab('https://www.google.com');
+    if (!restored) tabManager.createTab('speeddial');
   } else if (startup === 'homepage') {
-    tabManager.createTab(settingsStore.get('homepage') || 'https://www.google.com');
+    const activeEngine = settingsStore.get('searchEngine') ?? 'muthu';
+    tabManager.createTab(normalizeUrl(settingsStore.get('homepage') || 'speeddial', activeEngine));
   } else {
-    tabManager.createTab('https://www.google.com');
+    tabManager.createTab('speeddial');
   }
 
-  // ─── Resize Handler ──────────────────────────────────────────
-  mainWindow.on('resize', () => {
-    if (!mainWindow || !toolbarView) return;
-    const bounds = mainWindow.getContentBounds();
-    toolbarView.setBounds({ x: 0, y: 0, width: bounds.width, height: 110 });
-  });
+  // Note: Resize/maximize/restore bounds recalculation is handled cohesively by TabManager.updateAllBounds()
+  // so expanded overlays, docked banners, and active/background tabs stay synchronized without resetting to 110px.
 
   mainWindow.on('closed', () => {
     memoryManager.stop();
@@ -455,14 +454,16 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC.TAB_CREATE, (event, url?: unknown) => {
     assertAuthorizedSender(event, IPC.TAB_CREATE);
     if (!tabManager) return '';
-    const safeUrl = typeof url === 'string' && url.length <= 2048 ? normalizeUrl(url) : undefined;
+    const activeEngine = settingsStore?.get('searchEngine') ?? 'muthu';
+    const safeUrl = typeof url === 'string' && url.length <= 2048 ? normalizeUrl(url, activeEngine) : undefined;
     return tabManager.createTab(safeUrl, false);
   });
 
   ipcMain.handle(IPC.TAB_CREATE_PRIVATE, (event, url?: unknown) => {
     assertAuthorizedSender(event, IPC.TAB_CREATE_PRIVATE);
     if (!tabManager) return '';
-    const safeUrl = typeof url === 'string' && url.length <= 2048 ? normalizeUrl(url) : undefined;
+    const activeEngine = settingsStore?.get('searchEngine') ?? 'muthu';
+    const safeUrl = typeof url === 'string' && url.length <= 2048 ? normalizeUrl(url, activeEngine) : undefined;
     return tabManager.createTab(safeUrl, true);
   });
 
@@ -485,7 +486,8 @@ function registerIpcHandlers(): void {
     if (!tabManager || typeof url !== 'string' || url.length > 2048) return;
     const cleanId = typeof tabId === 'string' && tabId.length <= 128 ? tabId : '';
     const targetId = cleanId || tabManager.getActiveTabId() || tabManager.getTabList()[0]?.id || '';
-    if (targetId) tabManager.navigateTo(targetId, normalizeUrl(url));
+    const activeEngine = settingsStore?.get('searchEngine') ?? 'muthu';
+    if (targetId) tabManager.navigateTo(targetId, normalizeUrl(url, activeEngine));
   });
 
   ipcMain.handle(IPC.TAB_GO_BACK, (event, tabId: unknown) => {
@@ -534,15 +536,30 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(IPC.TOOLBAR_RESIZE, (event, height: unknown) => {
     assertAuthorizedSender(event, IPC.TOOLBAR_RESIZE);
+    if (tabManager) {
+      tabManager.setToolbarHeight(typeof height === 'number' ? height : 110);
+      return tabManager.getLayoutState();
+    }
     if (toolbarView && mainWindow) {
       const bounds = mainWindow.getContentBounds();
       const numHeight = clampToolbarHeight(height, bounds.height);
       toolbarView.setBounds({ x: 0, y: 0, width: bounds.width, height: numHeight });
-      if (tabManager) {
-        const tabOffset = numHeight <= 160 ? numHeight : 110;
-        tabManager.setToolbarHeight(tabOffset);
-      }
     }
+    return null;
+  });
+
+  ipcMain.handle(IPC.LAYOUT_UPDATE, (event, layoutRequest: unknown) => {
+    assertAuthorizedSender(event, IPC.LAYOUT_UPDATE);
+    if (!tabManager) return null;
+    if (!layoutRequest || typeof layoutRequest !== 'object') {
+      return tabManager.getLayoutState();
+    }
+    const req = layoutRequest as Record<string, unknown>;
+    return tabManager.setLayout({
+      toolbarVisualHeight: typeof req.toolbarVisualHeight === 'number' ? req.toolbarVisualHeight : undefined,
+      contentTopOffset: typeof req.contentTopOffset === 'number' ? req.contentTopOffset : undefined,
+      coversContentViewport: typeof req.coversContentViewport === 'boolean' ? req.coversContentViewport : undefined,
+    });
   });
 
 
@@ -588,26 +605,83 @@ function registerIpcHandlers(): void {
     return downloads;
   });
 
-  ipcMain.handle(IPC.VPN_ENABLE, async (event, region: VpnRegion) => {
+  ipcMain.handle(IPC.VPN_SELECT_PROFILE, async (event) => {
+    assertAuthorizedSender(event, IPC.VPN_SELECT_PROFILE);
+    if (!mainWindow) {
+      return { canceled: true, error: 'Main browser window is unavailable.' };
+    }
+    const picker = await dialog.showOpenDialog(mainWindow, {
+      title: 'Select WireGuard Configuration (.conf)',
+      properties: ['openFile'],
+      filters: [{ name: 'WireGuard Configuration', extensions: ['conf'] }],
+    });
+    if (picker.canceled || picker.filePaths.length === 0) {
+      return { canceled: true, ...vpnController.listProfiles() };
+    }
+    try {
+      const imported = vpnController.importProfile(picker.filePaths[0]);
+      return { canceled: false, ...imported, status: vpnController.getVpnStatus() };
+    } catch (err) {
+      return {
+        canceled: false,
+        error: err instanceof Error ? err.message : 'Failed to validate WireGuard profile.',
+        ...vpnController.listProfiles(),
+      };
+    }
+  });
+
+  ipcMain.handle(IPC.VPN_LIST_PROFILES, (event) => {
+    assertAuthorizedSender(event, IPC.VPN_LIST_PROFILES);
+    return vpnController.listProfiles();
+  });
+
+  ipcMain.handle(IPC.VPN_SET_ACTIVE_PROFILE, (event, profileId: unknown) => {
+    assertAuthorizedSender(event, IPC.VPN_SET_ACTIVE_PROFILE);
+    if (typeof profileId !== 'string' || !profileId.trim() || profileId.length > 128) {
+      return { error: 'Invalid profile ID.', ...vpnController.listProfiles() };
+    }
+    try {
+      return vpnController.setActiveProfile(profileId.trim());
+    } catch (err) {
+      return {
+        error: err instanceof Error ? err.message : 'Profile not found.',
+        ...vpnController.listProfiles(),
+      };
+    }
+  });
+
+  ipcMain.handle(IPC.VPN_REMOVE_PROFILE, async (event, profileId: unknown) => {
+    assertAuthorizedSender(event, IPC.VPN_REMOVE_PROFILE);
+    if (typeof profileId !== 'string' || !profileId.trim() || profileId.length > 128) {
+      return vpnController.listProfiles();
+    }
+    return vpnController.removeProfile(profileId.trim());
+  });
+
+  ipcMain.handle(IPC.VPN_ENABLE, async (event, arg?: unknown) => {
     assertAuthorizedSender(event, IPC.VPN_ENABLE);
     const validRegions = new Set<VpnRegion>(['US', 'EU', 'Asia']);
-    const safeRegion = validRegions.has(region) ? region : 'US';
+    let safeRegion: VpnRegion = 'US';
+    let profileId: string | undefined;
+
+    if (typeof arg === 'string' && validRegions.has(arg as VpnRegion)) {
+      safeRegion = arg as VpnRegion;
+    } else if (arg && typeof arg === 'object') {
+      const obj = arg as Record<string, unknown>;
+      if (typeof obj.region === 'string' && validRegions.has(obj.region as VpnRegion)) {
+        safeRegion = obj.region as VpnRegion;
+      }
+      if (typeof obj.profileId === 'string' && obj.profileId.trim() && obj.profileId.length <= 128) {
+        profileId = obj.profileId.trim();
+      }
+    }
+
     if (proxyManager?.isEnabled()) {
       await proxyManager.disable();
     }
     const locMap: Record<VpnRegion, string> = { US: 'us-east', EU: 'eu-central', Asia: 'asia-sg' };
-    const res = await vpnController.connectVpn(locMap[safeRegion]);
-    return {
-      enabled: res.state === 'connected' && res.verified,
-      region: safeRegion,
-      state: res.state,
-      mode: res.networkMode,
-      protocol: res.tunnelInfo.protocol,
-      verified: res.verified,
-      transportEncrypted: res.transportEncrypted,
-      endpoint: res.tunnelInfo.endpoint || 'none',
-      message: res.message,
-    };
+    await vpnController.connectVpn(locMap[safeRegion], profileId ? { profileId } : undefined);
+    return vpnController.getVpnStatus(safeRegion);
   });
 
   ipcMain.handle(IPC.VPN_DISABLE, async (event) => {
@@ -615,17 +689,8 @@ function registerIpcHandlers(): void {
     if (proxyManager?.isEnabled()) {
       await proxyManager.disable();
     }
-    const res = await vpnController.setDirect();
-    return {
-      enabled: false,
-      region: 'US' as VpnRegion,
-      state: res.state,
-      mode: 'direct' as const,
-      verified: false,
-      transportEncrypted: false,
-      endpoint: 'Direct connection',
-      message: res.message,
-    };
+    await vpnController.setDirect();
+    return vpnController.getVpnStatus('US');
   });
 
   ipcMain.handle(IPC.PROXY_ENABLE, async (event, config?: unknown) => {
@@ -663,18 +728,7 @@ function registerIpcHandlers(): void {
     if (proxyManager?.isEnabled()) {
       return proxyManager.getStatus();
     }
-    const status = vpnController.getStatus();
-    return {
-      enabled: status.state === 'connected' && status.verified,
-      region: 'US' as VpnRegion,
-      state: status.state,
-      mode: status.networkMode,
-      protocol: status.proxyInfo?.protocol ?? status.tunnelInfo.protocol,
-      verified: status.verified,
-      transportEncrypted: status.transportEncrypted,
-      endpoint: status.tunnelInfo.endpoint || status.selectedLocation,
-      message: status.message,
-    };
+    return vpnController.getVpnStatus();
   });
 
   ipcMain.handle(IPC.VPN_CHECK_IP, async (event) => {
@@ -831,6 +885,25 @@ function registerIpcHandlers(): void {
     return null;
   });
 
+  ipcMain.handle(IPC.SEARCH_EXECUTE, async (event, payload: unknown) => {
+    assertAuthorizedSender(event, IPC.SEARCH_EXECUTE);
+    let query = '';
+    let tabId = '';
+    if (typeof payload === 'string') {
+      query = payload;
+    } else if (payload && typeof payload === 'object') {
+      const obj = payload as Record<string, unknown>;
+      if (typeof obj.query === 'string') query = obj.query;
+      if (typeof obj.tabId === 'string') tabId = obj.tabId;
+    }
+    if (query.length > 2048 || tabId.length > 128) return null;
+
+    if (tabManager && tabId) {
+      return tabManager.executeSearchForTab(tabId, query);
+    }
+    return searchClient?.search(query) ?? null;
+  });
+
   ipcMain.handle(IPC.AI_SUMMARIZE_PAGE, async (event, title: string, url: string, content: string) => {
     assertAuthorizedSender(event, IPC.AI_SUMMARIZE_PAGE);
     const activeTab = tabManager?.getActiveTabId();
@@ -938,6 +1011,11 @@ app.userAgentFallback = CHROME_UA;
 app.whenReady().then(async () => {
   setupCertificateHandling();
   googleOAuthService = new GoogleOAuthService();
+  googleOAuthService.onStatusChanged((status) => {
+    if (toolbarView && !toolbarView.webContents.isDestroyed()) {
+      toolbarView.webContents.send(IPC.AUTH_STATUS_CHANGED, status);
+    }
+  });
   registerIpcHandlers();
   registerWindowControls();
   setupDownloadListener();
@@ -1031,6 +1109,16 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', async () => {
+  try {
+    await vpnController?.shutdown();
+  } catch {
+    // Ignore tunnel cleanup errors on quit
+  }
+  try {
+    googleOAuthService?.cancelFlow();
+  } catch {
+    // Ignore OAuth cleanup errors on quit
+  }
   if (settingsStore) {
     const clearCookies = settingsStore.get('clearCookiesOnExit');
     const clearCache = settingsStore.get('clearCacheOnExit');

@@ -26,6 +26,21 @@ public class DocumentEntity {
     @Column(nullable = false, length = 255)
     private String domain;
 
+    @Column(name = "embedding_model", length = 128)
+    private String embeddingModel;
+
+    @Column(name = "embedding_dimensions")
+    private Integer embeddingDimensions;
+
+    @Column(name = "embedding_status", nullable = false, length = 32)
+    private String embeddingStatus = "PENDING";
+
+    @Column(name = "embedding_error", columnDefinition = "TEXT")
+    private String embeddingError;
+
+    @Column(name = "embedding_updated_at")
+    private LocalDateTime embeddingUpdatedAt;
+
     @Column(name = "indexed_at")
     private LocalDateTime indexedAt = LocalDateTime.now();
 
@@ -38,6 +53,7 @@ public class DocumentEntity {
         this.snippet = snippet;
         this.content = content;
         this.domain = domain;
+        this.embeddingStatus = "PENDING";
         this.indexedAt = LocalDateTime.now();
     }
 
@@ -58,6 +74,21 @@ public class DocumentEntity {
 
     public String getDomain() { return domain; }
     public void setDomain(String domain) { this.domain = domain; }
+
+    public String getEmbeddingModel() { return embeddingModel; }
+    public void setEmbeddingModel(String embeddingModel) { this.embeddingModel = embeddingModel; }
+
+    public Integer getEmbeddingDimensions() { return embeddingDimensions; }
+    public void setEmbeddingDimensions(Integer embeddingDimensions) { this.embeddingDimensions = embeddingDimensions; }
+
+    public String getEmbeddingStatus() { return embeddingStatus; }
+    public void setEmbeddingStatus(String embeddingStatus) { this.embeddingStatus = embeddingStatus; }
+
+    public String getEmbeddingError() { return embeddingError; }
+    public void setEmbeddingError(String embeddingError) { this.embeddingError = embeddingError; }
+
+    public LocalDateTime getEmbeddingUpdatedAt() { return embeddingUpdatedAt; }
+    public void setEmbeddingUpdatedAt(LocalDateTime embeddingUpdatedAt) { this.embeddingUpdatedAt = embeddingUpdatedAt; }
 
     public LocalDateTime getIndexedAt() { return indexedAt; }
     public void setIndexedAt(LocalDateTime indexedAt) { this.indexedAt = indexedAt; }

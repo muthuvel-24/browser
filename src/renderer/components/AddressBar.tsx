@@ -4,6 +4,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import type { AdBlockStats, VpnStatus, DownloadItemInfo } from '../../main/types';
+import type { OAuthStatusSummary } from '../../main/google-oauth-service';
 import { isGoogleAuthUrl, isGoogleSignInRejectionUrl } from '../../shared/auth-utils';
 import DownloadManager from './DownloadManager';
 import './AddressBar.css';
@@ -17,6 +18,7 @@ interface AddressBarProps {
   isPrivate?: boolean;
   adBlockStats?: AdBlockStats;
   vpnStatus?: VpnStatus;
+  authStatus?: OAuthStatusSummary;
   downloads?: DownloadItemInfo[];
   onNavigate: (url: string) => void;
   onBack: () => void;
@@ -25,6 +27,7 @@ interface AddressBarProps {
   onStop: () => void;
   onHome: () => void;
   onToggleVpnModal: () => void;
+  onOpenAccountSettings?: () => void;
   onMenuClick?: () => void;
   onAdBlockClick?: () => void;
   onAiClick?: () => void;
@@ -43,6 +46,15 @@ function isSecure(url: string): boolean {
 
 function getDisplayUrl(url: string): string {
   if (!url || url === 'about:blank' || url === 'speeddial') return '';
+  if (url.toLowerCase().startsWith('muthu://search')) {
+    try {
+      const parsed = new URL(url);
+      const q = parsed.searchParams.get('q');
+      return q ? q : url;
+    } catch {
+      return url;
+    }
+  }
   return url;
 }
 
@@ -55,6 +67,7 @@ const AddressBar: React.FC<AddressBarProps> = ({
   isPrivate,
   adBlockStats,
   vpnStatus,
+  authStatus,
   downloads = [],
   onNavigate,
   onBack,
@@ -63,6 +76,7 @@ const AddressBar: React.FC<AddressBarProps> = ({
   onStop,
   onHome,
   onToggleVpnModal,
+  onOpenAccountSettings,
   onMenuClick,
   onAdBlockClick,
   onAiClick,
@@ -320,9 +334,35 @@ const AddressBar: React.FC<AddressBarProps> = ({
           </button>
         )}
 
-        {/* Profile */}
-        <button className="url-action-btn" title="Google Chrome Profile (Guest/User)">
-          👤
+        {/* Profile / Google Account Button */}
+        <button
+          className="url-action-btn"
+          id="btn-account-profile"
+          onClick={onOpenAccountSettings}
+          title={
+            authStatus?.authenticated
+              ? `Signed in to Muthu Browser: ${authStatus.account?.email || authStatus.account?.name || 'Google Account'} (Desktop OAuth)`
+              : authStatus?.needsReauth
+              ? 'Google Account session expired — click to re-authenticate'
+              : 'Google Account (Desktop OAuth Settings)'
+          }
+          style={
+            authStatus?.authenticated
+              ? {
+                  background: '#1e3a5f',
+                  color: '#8ab4f8',
+                  fontWeight: 700,
+                  borderRadius: '50%',
+                  border: '1px solid #8ab4f8',
+                }
+              : authStatus?.needsReauth
+              ? { color: '#fdd663', fontWeight: 700 }
+              : undefined
+          }
+        >
+          {authStatus?.authenticated
+            ? (authStatus.account?.name?.[0] || authStatus.account?.email?.[0] || 'G').toUpperCase()
+            : '👤'}
         </button>
 
         {/* 3-Dot Chrome Settings Menu */}

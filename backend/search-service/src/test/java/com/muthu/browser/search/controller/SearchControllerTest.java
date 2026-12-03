@@ -4,6 +4,7 @@ import com.muthu.browser.search.repository.DocumentRepository;
 import com.muthu.browser.search.security.RobotsTxtParser;
 import com.muthu.browser.search.security.SafeHttpConnector;
 import com.muthu.browser.search.security.SafeUrlValidator;
+import com.muthu.browser.search.service.EmbeddingBackfillService;
 import com.muthu.browser.search.service.EmbeddingService;
 import com.muthu.browser.search.service.HybridSearchService;
 import com.muthu.browser.search.service.PoliteCrawlerService;
@@ -57,10 +58,6 @@ class SearchControllerTest {
         }
     }
 
-    /**
-     * Pure JDK Proxy helper simulating DataSource / Connection / PreparedStatement / ResultSet
-     * cleanly on any JVM version without bytecode manipulation of JDK SQL modules.
-     */
     private static DataSource createStubDataSource(boolean dbUp, boolean pgvectorPresent, long documentCount) {
         return (DataSource) Proxy.newProxyInstance(
                 DataSource.class.getClassLoader(),
@@ -85,8 +82,13 @@ class SearchControllerTest {
                     case "isValid" -> true;
                     case "prepareStatement" -> {
                         String sql = String.valueOf(args[0]);
-                        boolean isExtQuery = sql.contains("pg_extension");
-                        yield createStubPreparedStatement(isExtQuery ? pgvectorPresent : true, isExtQuery ? 1L : documentCount);
+                        if (sql.contains("pg_extension")) {
+                            yield createStubPreparedStatement(pgvectorPresent, 1L, null);
+                        }
+                        if (sql.contains("pg_attribute")) {
+                            yield createStubPreparedStatement(true, 0L, "vector(768)");
+                        }
+                        yield createStubPreparedStatement(true, documentCount, null);
                     }
                     case "close" -> null;
                     default -> null;
@@ -94,19 +96,19 @@ class SearchControllerTest {
         );
     }
 
-    private static PreparedStatement createStubPreparedStatement(boolean hasRow, long countVal) {
+    private static PreparedStatement createStubPreparedStatement(boolean hasRow, long countVal, String textVal) {
         return (PreparedStatement) Proxy.newProxyInstance(
                 PreparedStatement.class.getClassLoader(),
                 new Class<?>[]{PreparedStatement.class},
                 (proxy, method, args) -> switch (method.getName()) {
-                    case "executeQuery" -> createStubResultSet(hasRow, countVal);
+                    case "executeQuery" -> createStubResultSet(hasRow, countVal, textVal);
                     case "close" -> null;
                     default -> null;
                 }
         );
     }
 
-    private static ResultSet createStubResultSet(boolean hasRow, long countVal) {
+    private static ResultSet createStubResultSet(boolean hasRow, long countVal, String textVal) {
         final boolean[] firstCall = {true};
         return (ResultSet) Proxy.newProxyInstance(
                 ResultSet.class.getClassLoader(),
@@ -120,10 +122,21 @@ class SearchControllerTest {
                         yield false;
                     }
                     case "getLong" -> countVal;
+                    case "getString" -> textVal;
                     case "close" -> null;
                     default -> null;
                 }
         );
+    }
+
+    private static String jsonFloatArray(int dims, float val) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < dims; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(val);
+        }
+        sb.append(']');
+        return sb.toString();
     }
 
     @BeforeEach
@@ -134,11 +147,8 @@ class SearchControllerTest {
         crawlerService = new RecordingCrawlerService(documentRepository, safeUrlValidator);
     }
 
-    // ─── Priority 4: Crawler Secret & SSRF Hardening Tests ─────────────────
-
     @Test
     void unitRejectsHardcodedFallbackSecretWhenCrawlerKeyUnconfigured() {
-        // [UNIT]: No hardcoded fallback like "muthu-dev-crawler-key-only" exists on SearchController
         SearchController controller = new SearchController(searchService, crawlerService, safeUrlValidator);
         controller.setCrawlerSecretKey("");
 
@@ -152,7 +162,6 @@ class SearchControllerTest {
 
     @Test
     void unitRejectsNullSecretEvenWithEmptyHeader() {
-        // [UNIT]: Must fail closed when server secret is null
         SearchController controller = new SearchController(searchService, crawlerService, safeUrlValidator);
         controller.setCrawlerSecretKey(null);
 
@@ -163,7 +172,6 @@ class SearchControllerTest {
 
     @Test
     void unitRejectsInvalidCrawlerHeaderAndAcceptsMatchingConfiguredSecret() {
-        // [UNIT]: Constant-time check rejects wrong/old fallback key and accepts configured secret
         SearchController controller = new SearchController(searchService, crawlerService, safeUrlValidator);
         controller.setCrawlerSecretKey("configured-strong-crawler-key-32chars!");
 
@@ -184,7 +192,6 @@ class SearchControllerTest {
 
     @Test
     void unitBlocksSsrfTargetsEvenWithValidCrawlerSecret() {
-        // [UNIT]: SSRF validator blocks loopback/metadata/file URLs at controller boundary
         SearchController controller = new SearchController(searchService, crawlerService, safeUrlValidator);
         controller.setCrawlerSecretKey("configured-strong-crawler-key-32chars!");
 
@@ -203,7 +210,6 @@ class SearchControllerTest {
 
     @Test
     void integrationSpringContextDoesNotDefaultToHardcodedCrawlerSecret() {
-        // [REAL SPRING CONTEXT]: Verifies @Value("${crawler.api.secret-key:}") resolves empty without application-dev
         new ApplicationContextRunner()
                 .withBean(HybridSearchService.class, () -> searchService)
                 .withBean(PoliteCrawlerService.class, () -> crawlerService)
@@ -218,14 +224,11 @@ class SearchControllerTest {
                 });
     }
 
-    // ─── Priority 3: Accurate Database / Embedding / Search Health Readiness ─
-
     @Test
     void mockedHealthReportsDown503WhenDatabaseUnreachable() {
-        // [MOCKED DATASOURCE]: Unreachable database must yield 503 DOWN and unavailable search mode
         DataSource downDs = createStubDataSource(false, false, 0L);
         EmbeddingService offlineEmbed = new EmbeddingService(
-                "ollama", "http://127.0.0.1:1", "all-minilm", 384, true,
+                "ollama", "http://127.0.0.1:1", "nomic-embed-text", 768, true,
                 HttpClient.newHttpClient(), new com.fasterxml.jackson.databind.ObjectMapper()
         );
 
@@ -242,6 +245,10 @@ class SearchControllerTest {
         assertEquals(false, db.get("connected"));
 
         @SuppressWarnings("unchecked")
+        Map<String, Object> embedding = (Map<String, Object>) health.getBody().get("embedding");
+        assertEquals(768, embedding.get("expectedDimensions"));
+
+        @SuppressWarnings("unchecked")
         Map<String, Object> search = (Map<String, Object>) health.getBody().get("search");
         assertEquals(false, search.get("keywordReady"));
         assertEquals(false, search.get("vectorReady"));
@@ -249,37 +256,11 @@ class SearchControllerTest {
     }
 
     @Test
-    void mockedHealthReportsDegradedKeywordOnlyWhenPgvectorOrEmbeddingsOffline() {
-        // [MOCKED DB]: DB reachable & documents table ready, but pgvector absent and Ollama offline -> DEGRADED keyword_only
-        DataSource keywordOnlyDs = createStubDataSource(true, false, 5L);
-        EmbeddingService offlineEmbed = new EmbeddingService(
-                "ollama", "http://127.0.0.1:1", "all-minilm", 384, true,
-                HttpClient.newHttpClient(), new com.fasterxml.jackson.databind.ObjectMapper()
-        );
-
-        SearchController controller = new SearchController(
-                searchService, crawlerService, safeUrlValidator, offlineEmbed, documentRepository, keywordOnlyDs
-        );
-
-        ResponseEntity<Map<String, Object>> health = controller.health();
-        assertEquals(HttpStatus.OK, health.getStatusCode());
-        assertEquals("DEGRADED", health.getBody().get("status"));
-
-        @SuppressWarnings("unchecked")
-        Map<String, Object> search = (Map<String, Object>) health.getBody().get("search");
-        assertEquals(true, search.get("keywordReady"));
-        assertEquals(false, search.get("vectorReady"));
-        assertEquals(false, search.get("hybridReady"));
-        assertEquals("keyword_only", search.get("activeSearchMode"));
-        assertEquals(false, search.get("aiSynthesisReady"));
-    }
-
-    @Test
-    void realHttpHealthReportsUpHybridReadyWhenDbPgvectorAndEmbeddingsAllReady() throws Exception {
-        // [REAL LOOPBACK EMBEDDING PROBE + STUB PGVECTOR DATASOURCE]
+    void mockedHealthReportsDegradedWhenModelMissingFromOllamaTags() throws Exception {
+        // [REAL LOOPBACK OLLAMA WITHOUT CONFIGURED MODEL]: Must report DEGRADED & modelPresent=false
         HttpServer mockOllamaTags = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         mockOllamaTags.createContext("/api/tags", exchange -> {
-            byte[] body = "{\"models\":[]}".getBytes(StandardCharsets.UTF_8);
+            byte[] body = "{\"models\":[{\"name\":\"llama3:latest\"}]}".getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(200, body.length);
             try (OutputStream os = exchange.getResponseBody()) {
                 os.write(body);
@@ -290,10 +271,10 @@ class SearchControllerTest {
         try {
             int port = mockOllamaTags.getAddress().getPort();
             DataSource pgvectorReadyDs = createStubDataSource(true, true, 4L);
-            Mockito.when(documentRepository.countEmbeddedDocuments()).thenReturn(4L);
+            Mockito.when(documentRepository.countMatchingEmbeddedDocuments("nomic-embed-text", 768)).thenReturn(4L);
 
             EmbeddingService liveEmbed = new EmbeddingService(
-                    "ollama", "http://127.0.0.1:" + port, "all-minilm", 384, true,
+                    "ollama", "http://127.0.0.1:" + port, "nomic-embed-text", 768, true,
                     HttpClient.newHttpClient(), new com.fasterxml.jackson.databind.ObjectMapper()
             );
 
@@ -303,7 +284,68 @@ class SearchControllerTest {
 
             ResponseEntity<Map<String, Object>> health = controller.health();
             assertEquals(HttpStatus.OK, health.getStatusCode());
+            assertEquals("DEGRADED", health.getBody().get("status"));
+
+            @SuppressWarnings("unchecked")
+            Map<String, Object> embedding = (Map<String, Object>) health.getBody().get("embedding");
+            assertEquals(true, embedding.get("reachable"));
+            assertEquals(false, embedding.get("modelPresent"));
+            assertEquals(false, embedding.get("ready"));
+
+            @SuppressWarnings("unchecked")
+            Map<String, Object> search = (Map<String, Object>) health.getBody().get("search");
+            assertEquals(false, search.get("vectorReady"));
+            assertEquals("keyword_only", search.get("activeSearchMode"));
+        } finally {
+            mockOllamaTags.stop(0);
+        }
+    }
+
+    @Test
+    void realHttpHealthReportsUpHybridReadyWhenModelPresentAnd768DimensionsVerified() throws Exception {
+        // [REAL LOOPBACK OLLAMA + STUB PGVECTOR DATASOURCE]
+        HttpServer mockOllama = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        mockOllama.createContext("/api/tags", exchange -> {
+            byte[] body = "{\"models\":[{\"name\":\"nomic-embed-text:latest\"}]}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(body);
+            }
+        });
+        mockOllama.createContext("/api/embeddings", exchange -> {
+            byte[] body = ("{\"embedding\":" + jsonFloatArray(768, 0.25f) + "}").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(body);
+            }
+        });
+        mockOllama.start();
+
+        try {
+            int port = mockOllama.getAddress().getPort();
+            DataSource pgvectorReadyDs = createStubDataSource(true, true, 4L);
+            Mockito.when(documentRepository.countMatchingEmbeddedDocuments("nomic-embed-text", 768)).thenReturn(4L);
+
+            EmbeddingService liveEmbed = new EmbeddingService(
+                    "ollama", "http://127.0.0.1:" + port, "nomic-embed-text", 768, true,
+                    HttpClient.newHttpClient(), new com.fasterxml.jackson.databind.ObjectMapper()
+            );
+            EmbeddingBackfillService backfillService = new EmbeddingBackfillService(documentRepository, liveEmbed, pgvectorReadyDs);
+
+            SearchController controller = new SearchController(
+                    searchService, crawlerService, safeUrlValidator, liveEmbed, documentRepository, pgvectorReadyDs, backfillService
+            );
+
+            ResponseEntity<Map<String, Object>> health = controller.health();
+            assertEquals(HttpStatus.OK, health.getStatusCode());
             assertEquals("UP", health.getBody().get("status"));
+
+            @SuppressWarnings("unchecked")
+            Map<String, Object> embedding = (Map<String, Object>) health.getBody().get("embedding");
+            assertEquals(true, embedding.get("modelPresent"));
+            assertEquals(true, embedding.get("dimensionMatch"));
+            assertEquals(768, embedding.get("observedDimensions"));
+            assertEquals(768, embedding.get("expectedDimensions"));
 
             @SuppressWarnings("unchecked")
             Map<String, Object> search = (Map<String, Object>) health.getBody().get("search");
@@ -312,7 +354,28 @@ class SearchControllerTest {
             assertEquals(true, search.get("hybridReady"));
             assertEquals("hybrid_rrf", search.get("activeSearchMode"));
         } finally {
-            mockOllamaTags.stop(0);
+            mockOllama.stop(0);
         }
+    }
+
+    @Test
+    void unitBackfillEndpointRequiresConfiguredAdminKey() {
+        DataSource ds = createStubDataSource(true, true, 0L);
+        EmbeddingService embed = new EmbeddingService(
+                "ollama", "http://127.0.0.1:1", "nomic-embed-text", 768, true,
+                HttpClient.newHttpClient(), new com.fasterxml.jackson.databind.ObjectMapper()
+        );
+        EmbeddingBackfillService backfillService = new EmbeddingBackfillService(documentRepository, embed, ds);
+        SearchController controller = new SearchController(
+                searchService, crawlerService, safeUrlValidator, embed, documentRepository, ds, backfillService
+        );
+        controller.setCrawlerSecretKey("backfill-secret-key-999");
+
+        assertEquals(HttpStatus.UNAUTHORIZED,
+                controller.triggerBackfill(10, false, "wrong-key").getStatusCode());
+        assertEquals(HttpStatus.UNAUTHORIZED,
+                controller.backfillStatus("wrong-key").getStatusCode());
+        assertEquals(HttpStatus.OK,
+                controller.backfillStatus("backfill-secret-key-999").getStatusCode());
     }
 }

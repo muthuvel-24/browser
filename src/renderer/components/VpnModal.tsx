@@ -1,36 +1,51 @@
 import React, { useState } from 'react';
-import type { VpnStatus, VpnRegion, ProxyProtocol } from '../../main/types';
+import type { VpnStatus, VpnRegion, ProxyProtocol, VpnProfileSummary } from '../../main/types';
 import './VpnModal.css';
 
 interface VpnModalProps {
   status: VpnStatus;
-  onEnable: (region: VpnRegion) => void;
+  profiles?: VpnProfileSummary[];
+  activeProfileId?: string | null;
+  onSelectProfileFile?: () => Promise<{
+    canceled: boolean;
+    error?: string;
+    profiles: VpnProfileSummary[];
+    activeProfileId: string | null;
+  }>;
+  onSetActiveProfile?: (profileId: string) => Promise<void>;
+  onRemoveProfile?: (profileId: string) => Promise<void>;
+  onEnable: (arg?: VpnRegion | { region?: VpnRegion; profileId?: string }) => Promise<VpnStatus | undefined> | void;
   onDisable: () => void;
   onEnableProxy?: (config: { protocol: ProxyProtocol; host: string; port: number; region?: VpnRegion }) => Promise<VpnStatus | undefined>;
   onDisableProxy?: () => Promise<VpnStatus | undefined>;
   onClose: () => void;
 }
 
-const LOCATIONS: Array<{ id: VpnRegion; label: string; city: string }> = [
-  { id: 'US', label: 'United States', city: 'New York (Requires WireGuard profile)' },
-  { id: 'EU', label: 'Europe', city: 'Frankfurt (Requires WireGuard profile)' },
-  { id: 'Asia', label: 'Asia-Pacific', city: 'Singapore (Requires WireGuard profile)' },
+const LOCATIONS: Array<{ id: VpnRegion; label: string }> = [
+  { id: 'US', label: 'United States' },
+  { id: 'EU', label: 'Europe' },
+  { id: 'Asia', label: 'Asia-Pacific' },
 ];
 
 function getStatusBadgeText(status: VpnStatus): { text: string; active: boolean } {
   if (status.state === 'connecting') return { text: 'VERIFYING...', active: false };
-  if (status.state === 'error') return { text: 'ERROR / FAIL-CLOSED', active: false };
+  if (status.state === 'error') return { text: 'ERROR / UNVERIFIED', active: false };
   if (status.enabled && status.state === 'connected' && status.verified !== false) {
     if (status.mode === 'https-proxy') return { text: 'HTTPS PROXY CONNECTED', active: true };
     if (status.mode === 'http-proxy') return { text: 'HTTP PROXY CONNECTED', active: true };
     if (status.mode === 'socks5-proxy') return { text: 'SOCKS5 LISTENER CONNECTED', active: true };
-    return { text: 'VPN TUNNEL CONNECTED', active: true };
+    return { text: 'WIREGUARD VPN VERIFIED', active: true };
   }
   return { text: 'DISCONNECTED', active: false };
 }
 
 export const VpnModal: React.FC<VpnModalProps> = ({
   status,
+  profiles = [],
+  activeProfileId = null,
+  onSelectProfileFile,
+  onSetActiveProfile,
+  onRemoveProfile,
   onEnable,
   onDisable,
   onEnableProxy,
@@ -42,20 +57,51 @@ export const VpnModal: React.FC<VpnModalProps> = ({
   const [proxyHost, setProxyHost] = useState('127.0.0.1');
   const [proxyPort, setProxyPort] = useState('9050');
   const [proxyProto, setProxyProto] = useState<ProxyProtocol>('socks5');
-  const [ipData, setIpData] = useState<{ ip: string; status: string; encrypted: boolean } | null>(null);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [isSelectingFile, setIsSelectingFile] = useState(false);
+  const [ipData, setIpData] = useState<{
+    ip: string;
+    status: string;
+    encrypted: boolean;
+    proxyTransportEncrypted?: boolean;
+    destinationTls?: boolean;
+  } | null>(null);
   const [isVerifying, setIsVerifying] = useState(false);
 
   const badge = getStatusBadgeText(status);
-  const isVpnActive = (status.mode === 'wireguard-vpn' || status.mode === 'openvpn-vpn') && status.state === 'connected';
+  const isVpnActive = Boolean(
+    (status.mode === 'wireguard-vpn' || status.mode === 'openvpn-vpn') &&
+    status.state === 'connected' &&
+    status.verified
+  );
   const isProxyActive = status.mode === 'http-proxy' || status.mode === 'https-proxy' || status.mode === 'socks5-proxy';
+  const selectedProfile =
+    profiles.find((p) => p.id === (activeProfileId || status.selectedProfile?.id)) ||
+    status.selectedProfile ||
+    null;
 
   const handleToggleVpn = () => {
+    setProfileError(null);
     if (isVpnActive || status.enabled) {
       onDisable();
       setIpData(null);
     } else {
-      onEnable(selectedRegion);
+      void onEnable({ region: selectedRegion, profileId: selectedProfile?.id });
       setIpData(null);
+    }
+  };
+
+  const handleImportProfile = async () => {
+    if (!onSelectProfileFile) return;
+    setProfileError(null);
+    setIsSelectingFile(true);
+    try {
+      const res = await onSelectProfileFile();
+      if (res && !res.canceled && res.error) {
+        setProfileError(res.error);
+      }
+    } finally {
+      setIsSelectingFile(false);
     }
   };
 
@@ -106,7 +152,7 @@ export const VpnModal: React.FC<VpnModalProps> = ({
 
   return (
     <div className="vpn-modal-overlay" onClick={onClose}>
-      <div className="vpn-modal-card" onClick={(e) => e.stopPropagation()}>
+      <div className="vpn-modal-card" onClick={(e) => e.stopPropagation()} style={{ width: '360px', maxHeight: 'calc(100vh - 110px)', overflowY: 'auto' }}>
         <div className="vpn-header">
           <div className="vpn-title">
             <span>🛡️ Network Privacy & Proxy Control</span>
@@ -122,7 +168,7 @@ export const VpnModal: React.FC<VpnModalProps> = ({
             className={`vpn-mode-tab ${activeTab === 'tunnel' ? 'vpn-mode-tab--active' : ''}`}
             onClick={() => setActiveTab('tunnel')}
           >
-            Native VPN Tunnel
+            Native WireGuard VPN
           </button>
           <button
             className={`vpn-mode-tab ${activeTab === 'proxy' ? 'vpn-mode-tab--active' : ''}`}
@@ -136,52 +182,126 @@ export const VpnModal: React.FC<VpnModalProps> = ({
           <>
             <div className="vpn-toggle-row">
               <div>
-                <div className="vpn-toggle-label">WireGuard Kernel Tunnel</div>
-                <div className="vpn-toggle-sub">Requires local WireGuard installation and signed .conf profile</div>
+                <div className="vpn-toggle-label">WireGuard Tunnel</div>
+                <div className="vpn-toggle-sub">
+                  {selectedProfile
+                    ? `Profile: ${selectedProfile.name} (${selectedProfile.endpointHost || 'endpoint configured'})`
+                    : 'Select a valid WireGuard .conf profile to enable'}
+                </div>
               </div>
               <label className="switch">
                 <input
                   type="checkbox"
                   checked={isVpnActive}
                   onChange={handleToggleVpn}
+                  disabled={!selectedProfile && !isVpnActive}
                 />
                 <span className="slider"></span>
               </label>
             </div>
 
+            {/* Profile Picker & List */}
             <div className="vpn-field-group">
-              <label className="vpn-field-label">Tunnel Profile Region</label>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <label className="vpn-field-label">WireGuard Profile (.conf)</label>
+                <button
+                  type="button"
+                  className="vpn-verify-btn"
+                  id="btn-vpn-import-profile"
+                  onClick={handleImportProfile}
+                  disabled={isSelectingFile}
+                >
+                  {isSelectingFile ? 'Selecting...' : '+ Import .conf'}
+                </button>
+              </div>
+
+              {profiles.length > 0 ? (
+                <div style={{ display: 'flex', gap: '6px', marginTop: '6px' }}>
+                  <select
+                    className="vpn-select"
+                    style={{ flex: 1 }}
+                    value={selectedProfile?.id || ''}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      if (nextId && onSetActiveProfile) {
+                        void onSetActiveProfile(nextId);
+                      }
+                    }}
+                  >
+                    {profiles.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.endpointHost || 'peer'})
+                      </option>
+                    ))}
+                  </select>
+                  {selectedProfile && onRemoveProfile && (
+                    <button
+                      type="button"
+                      className="vpn-verify-btn"
+                      title="Remove selected WireGuard profile"
+                      onClick={() => void onRemoveProfile(selectedProfile.id)}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="vpn-proxy-note" style={{ marginTop: '4px' }}>
+                  No WireGuard .conf profile imported yet. Private keys are stored locally with restrictive permissions and are never sent to remote servers or UI logs.
+                </div>
+              )}
+
+              {profileError && (
+                <div className="vpn-proxy-note" style={{ marginTop: '4px', color: '#f28b82' }}>
+                  {profileError}
+                </div>
+              )}
+            </div>
+
+            <div className="vpn-field-group">
+              <label className="vpn-field-label">Display Region Label</label>
               <select
                 className="vpn-select"
                 value={selectedRegion}
-                onChange={(e) => {
-                  const newRegion = e.target.value as VpnRegion;
-                  setSelectedRegion(newRegion);
-                  if (isVpnActive) onEnable(newRegion);
-                }}
+                onChange={(e) => setSelectedRegion(e.target.value as VpnRegion)}
               >
                 {LOCATIONS.map((loc) => (
                   <option key={loc.id} value={loc.id}>
-                    {loc.label} — {loc.city}
+                    {loc.label}
                   </option>
                 ))}
               </select>
             </div>
 
+            {/* Service & Handshake Breakdown */}
             <div className="vpn-endpoint-info">
               <div className="vpn-endpoint-row">
-                <span>Mode:</span>
-                <strong>{status.mode || 'direct'}</strong>
+                <span>Service State:</span>
+                <strong>{status.serviceState || 'not-installed'}</strong>
+              </div>
+              <div className="vpn-endpoint-row">
+                <span>Peer Handshake:</span>
+                <strong style={{ color: status.handshakeVerified ? '#81c995' : '#9aa0a6' }}>
+                  {status.handshakeVerified ? 'Verified' : 'Unverified'}
+                </strong>
+              </div>
+              <div className="vpn-endpoint-row">
+                <span>Tunnel Egress:</span>
+                <strong style={{ color: status.connectivityVerified ? '#81c995' : '#9aa0a6' }}>
+                  {status.connectivityVerified ? 'Reachable' : 'Unverified'}
+                </strong>
               </div>
               <div className="vpn-endpoint-row">
                 <span>Endpoint:</span>
                 <strong>{status.endpoint}</strong>
               </div>
-              <div className="vpn-endpoint-row">
-                <span>WebRTC IP Policy:</span>
-                <strong>disable_non_proxied_udp</strong>
-              </div>
             </div>
+
+            {status.requiresElevation && (
+              <div className="vpn-proxy-note" style={{ color: '#fdd663' }}>
+                Administrator / UAC elevation is required on Windows to install or stop system WireGuard tunnel services.
+              </div>
+            )}
           </>
         ) : (
           <div className="vpn-custom-proxy-form">
@@ -241,15 +361,15 @@ export const VpnModal: React.FC<VpnModalProps> = ({
             </div>
 
             <p className="vpn-proxy-note">
-              HTTP, HTTPS, and local SOCKS5 proxies route browser sessions through your configured
-              listener with fail-closed rules (no silent direct fallback). A local SOCKS5 listener is
-              not a commercial VPN service and requires an active proxy endpoint.
+              Requires HTTP 2xx JSON IP verification before showing connected. Fail-closed rules remain
+              active if the proxy fails (no silent direct fallback). Destination HTTPS TLS is separate
+              from proxy-hop encryption.
             </p>
           </div>
         )}
 
         {status.message && (
-          <div className="vpn-proxy-note" style={{ marginTop: '10px', color: status.state === 'error' ? '#f28b82' : '#8ab4f8' }}>
+          <div className="vpn-proxy-note" style={{ marginTop: '4px', color: status.state === 'error' ? '#f28b82' : '#8ab4f8' }}>
             {status.message}
           </div>
         )}
@@ -277,6 +397,18 @@ export const VpnModal: React.FC<VpnModalProps> = ({
                 <span>Status:</span>
                 <span>{ipData.status}</span>
               </div>
+              {typeof ipData.proxyTransportEncrypted === 'boolean' && (
+                <div className="vpn-result-row">
+                  <span>Proxy Hop TLS:</span>
+                  <span>{ipData.proxyTransportEncrypted ? 'Encrypted' : 'Unencrypted'}</span>
+                </div>
+              )}
+              {typeof ipData.destinationTls === 'boolean' && (
+                <div className="vpn-result-row">
+                  <span>Destination TLS:</span>
+                  <span>{ipData.destinationTls ? 'HTTPS' : 'HTTP'}</span>
+                </div>
+              )}
             </div>
           )}
         </div>

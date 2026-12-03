@@ -1,8 +1,10 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
+import type { OAuthStatusSummary, AuthFlowResult } from '../../main/google-oauth-service';
+import type { SearchEngine } from '../../main/settings-types';
 import './SettingsPage.css';
 
 export interface BrowserSettings {
-  searchEngine: 'google' | 'bing' | 'duckduckgo' | 'yahoo';
+  searchEngine: SearchEngine;
   homepage: string;
   startupBehavior: 'newTab' | 'lastSession' | 'homepage';
   theme: 'dark' | 'light' | 'system';
@@ -41,6 +43,11 @@ export interface SettingsPageProps {
   onSettingChange: (key: string, value: any) => void;
   onClearBrowsingData: (options: ClearDataOptions) => void;
   onClose: () => void;
+  initialSection?: string;
+  authStatus?: OAuthStatusSummary;
+  onAuthSignIn?: () => Promise<AuthFlowResult>;
+  onAuthRefresh?: () => Promise<AuthFlowResult>;
+  onAuthSignOut?: () => Promise<OAuthStatusSummary>;
   appVersion?: string;
 }
 
@@ -49,9 +56,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onSettingChange,
   onClearBrowsingData,
   onClose,
+  initialSection = 'general',
+  authStatus,
+  onAuthSignIn,
+  onAuthRefresh,
+  onAuthSignOut,
   appVersion = '1.0.0',
 }) => {
-  const [activeSection, setActiveSection] = useState('general');
+  const [activeSection, setActiveSection] = useState(initialSection);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authFeedback, setAuthFeedback] = useState<string | null>(null);
   const [showClearDataModal, setShowClearDataModal] = useState(false);
   const [newWhitelistDomain, setNewWhitelistDomain] = useState('');
   const [benchmarkResult, setBenchmarkResult] = useState<any>(null);
@@ -67,6 +81,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   const sections = [
     { id: 'general', label: '⚙️ General' },
+    { id: 'account', label: '👤 Google Account' },
     { id: 'appearance', label: '🎨 Appearance' },
     { id: 'search', label: '🔍 Search Engine' },
     { id: 'ai', label: '✨ AI Assistant' },
@@ -81,6 +96,60 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   ];
 
   const contentRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setActiveSection(initialSection);
+    if (initialSection !== 'general') {
+      const el = document.getElementById(`section-${initialSection}`);
+      el?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [initialSection]);
+
+  const handleGoogleSignIn = async () => {
+    if (!onAuthSignIn) return;
+    setAuthBusy(true);
+    setAuthFeedback(null);
+    try {
+      const res = await onAuthSignIn();
+      if (res.success && res.authenticated) {
+        setAuthFeedback('Signed in to Muthu Browser desktop OAuth using OS-backed secure storage.');
+      } else if (res.error) {
+        setAuthFeedback(res.error);
+      }
+    } catch (err) {
+      setAuthFeedback(err instanceof Error ? err.message : 'Google sign-in failed.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleTokenRefresh = async () => {
+    if (!onAuthRefresh) return;
+    setAuthBusy(true);
+    setAuthFeedback(null);
+    try {
+      const res = await onAuthRefresh();
+      if (res.success) {
+        setAuthFeedback('OAuth access token refreshed.');
+      } else if (res.error) {
+        setAuthFeedback(res.error);
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleGoogleSignOut = async () => {
+    if (!onAuthSignOut) return;
+    setAuthBusy(true);
+    setAuthFeedback(null);
+    try {
+      await onAuthSignOut();
+      setAuthFeedback('Signed out from Muthu Browser desktop OAuth.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
 
   const scrollToSection = (id: string) => {
     setActiveSection(id);
@@ -189,6 +258,84 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           </div>
         </section>
 
+        {/* 1b. Google Account (Desktop OAuth) */}
+        <section id="section-account" className="settingsSection">
+          <h2>👤 Google Account (Muthu Browser Desktop OAuth)</h2>
+          <div className="aboutCard">
+            <div>
+              <strong>Status: </strong>
+              <span style={{ color: authStatus?.authenticated ? '#81c995' : authStatus?.needsReauth ? '#fdd663' : '#9aa0a6' }}>
+                {authStatus?.authenticated
+                  ? authStatus.expired
+                    ? 'Expired Access Token (Refresh Available)'
+                    : 'Signed In'
+                  : authStatus?.needsReauth
+                  ? 'Session Expired — Sign In Required'
+                  : 'Signed Out'}
+              </span>
+            </div>
+            {authStatus?.account?.name && (
+              <div><strong>Name: </strong>{authStatus.account.name}</div>
+            )}
+            {authStatus?.account?.email && (
+              <div><strong>Email: </strong>{authStatus.account.email}</div>
+            )}
+            {authStatus?.expiresAt && (
+              <div><strong>Token Expires: </strong>{new Date(authStatus.expiresAt).toLocaleString()}</div>
+            )}
+            <div><strong>Storage Backend: </strong>{authStatus?.storageBackend || 'os-safe-storage'}</div>
+            {authStatus?.scope && (
+              <div><strong>Scopes: </strong>{authStatus.scope}</div>
+            )}
+            <div style={{ color: '#9aa0a6', fontSize: '12px', marginTop: '6px' }}>
+              {authStatus?.note ||
+                'Desktop Google OAuth authorizes Muthu Browser app features via your system default browser (RFC 8252 PKCE S256). It does not sign in or inject cookies into Google website tabs.'}
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '12px' }}>
+            <button
+              type="button"
+              id="btn-settings-google-signin"
+              className="primaryBtn"
+              disabled={authBusy}
+              onClick={() => void handleGoogleSignIn()}
+            >
+              {authBusy ? 'Working...' : authStatus?.authenticated ? 'Switch Google Account' : 'Sign in with Google'}
+            </button>
+
+            {authStatus?.hasRefreshToken && (
+              <button
+                type="button"
+                id="btn-settings-google-refresh"
+                className="secondaryBtn"
+                disabled={authBusy}
+                onClick={() => void handleTokenRefresh()}
+              >
+                Refresh Token
+              </button>
+            )}
+
+            {(authStatus?.authenticated || authStatus?.expired || authStatus?.hasRefreshToken) && (
+              <button
+                type="button"
+                id="btn-settings-google-signout"
+                className="dangerBtn"
+                disabled={authBusy}
+                onClick={() => void handleGoogleSignOut()}
+              >
+                Sign Out
+              </button>
+            )}
+          </div>
+
+          {(authFeedback || authStatus?.lastError) && (
+            <div style={{ marginTop: '10px', fontSize: '12px', color: authStatus?.lastError && !authStatus?.authenticated ? '#f28b82' : '#8ab4f8' }}>
+              {authFeedback || authStatus?.lastError}
+            </div>
+          )}
+        </section>
+
         {/* 2. Appearance */}
         <section id="section-appearance" className="settingsSection">
           <h2>🎨 Appearance</h2>
@@ -236,6 +383,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               value={settings.searchEngine}
               onChange={(e) => onSettingChange('searchEngine', e.target.value)}
             >
+              <option value="muthu">Muthu Search (Hybrid Backend)</option>
               <option value="google">Google Search</option>
               <option value="duckduckgo">DuckDuckGo (Privacy)</option>
               <option value="bing">Microsoft Bing</option>

@@ -81,6 +81,11 @@ const muthuAPI = {
     return ipcRenderer.invoke(IPC.TOOLBAR_RESIZE, height);
   },
 
+  /** Update separated toolbar visual overlay height and docked content top offset. */
+  setLayout: (layout: Partial<import('../main/types').BrowserLayoutRequest>): Promise<import('../main/types').BrowserLayoutState | null> => {
+    return ipcRenderer.invoke(IPC.LAYOUT_UPDATE, layout);
+  },
+
   /** Focus the active web content view. */
   focusContent: (): Promise<void> => {
     return ipcRenderer.invoke(IPC.CONTENT_FOCUS);
@@ -122,9 +127,46 @@ const muthuAPI = {
 
   // ─── VPN / Proxy ────────────────────────────────────────────
 
-  /** Enable VPN proxy for the given region. */
-  vpnEnable: (region: import('../main/types').VpnRegion): Promise<import('../main/types').VpnStatus> => {
-    return ipcRenderer.invoke(IPC.VPN_ENABLE, region);
+  /** Enable native WireGuard VPN tunnel for selected profile/region. */
+  vpnEnable: (arg?: import('../main/types').VpnRegion | { region?: import('../main/types').VpnRegion; profileId?: string }): Promise<import('../main/types').VpnStatus> => {
+    return ipcRenderer.invoke(IPC.VPN_ENABLE, arg ?? 'US');
+  },
+
+  /** Open native file picker to select and validate a WireGuard .conf profile. */
+  vpnSelectProfile: (): Promise<{
+    canceled: boolean;
+    error?: string;
+    profile?: import('../main/types').VpnProfileSummary;
+    profiles: import('../main/types').VpnProfileSummary[];
+    activeProfileId: string | null;
+    status?: import('../main/types').VpnStatus;
+  }> => {
+    return ipcRenderer.invoke(IPC.VPN_SELECT_PROFILE);
+  },
+
+  /** List stored WireGuard configuration profile summaries (never contains secrets). */
+  vpnListProfiles: (): Promise<{
+    profiles: import('../main/types').VpnProfileSummary[];
+    activeProfileId: string | null;
+  }> => {
+    return ipcRenderer.invoke(IPC.VPN_LIST_PROFILES);
+  },
+
+  /** Select an active stored WireGuard profile ID. */
+  vpnSetActiveProfile: (profileId: string): Promise<{
+    error?: string;
+    profiles: import('../main/types').VpnProfileSummary[];
+    activeProfileId: string | null;
+  }> => {
+    return ipcRenderer.invoke(IPC.VPN_SET_ACTIVE_PROFILE, profileId);
+  },
+
+  /** Remove a stored WireGuard profile and tear down its service if active. */
+  vpnRemoveProfile: (profileId: string): Promise<{
+    profiles: import('../main/types').VpnProfileSummary[];
+    activeProfileId: string | null;
+  }> => {
+    return ipcRenderer.invoke(IPC.VPN_REMOVE_PROFILE, profileId);
   },
 
   /** Disable VPN tunnel / proxy routing. */
@@ -215,6 +257,11 @@ const muthuAPI = {
   /** Execute Hybrid AI Search. */
   aiSearch: (query: string): Promise<any> => {
     return ipcRenderer.invoke(IPC.AI_SEARCH, query);
+  },
+
+  /** Execute backend search for an optional tab (tracks loading/empty/error/retry states). */
+  executeSearch: (payload: string | { query: string; tabId?: string }): Promise<import('../main/types').TabSearchState | import('../main/search-client').AiSearchResult | null> => {
+    return ipcRenderer.invoke(IPC.SEARCH_EXECUTE, payload);
   },
 
   /** Summarize current webpage. */
@@ -318,6 +365,24 @@ const muthuAPI = {
     };
     ipcRenderer.on(IPC.TAB_UPDATED, handler);
     return () => ipcRenderer.removeListener(IPC.TAB_UPDATED, handler);
+  },
+
+  /** Subscribe to per-tab search state updates. */
+  onSearchStateUpdated: (callback: (state: import('../main/types').TabSearchState) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: import('../main/types').TabSearchState) => {
+      callback(state);
+    };
+    ipcRenderer.on(IPC.SEARCH_STATE_UPDATED, handler);
+    return () => ipcRenderer.removeListener(IPC.SEARCH_STATE_UPDATED, handler);
+  },
+
+  /** Subscribe to Google OAuth status changes (never contains secrets). */
+  onAuthStatusChanged: (callback: (status: import('../main/google-oauth-service').OAuthStatusSummary) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, status: import('../main/google-oauth-service').OAuthStatusSummary) => {
+      callback(status);
+    };
+    ipcRenderer.on(IPC.AUTH_STATUS_CHANGED, handler);
+    return () => ipcRenderer.removeListener(IPC.AUTH_STATUS_CHANGED, handler);
   },
 
   /** Subscribe to Find in Page match updates. */

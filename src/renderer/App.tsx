@@ -1,15 +1,16 @@
 /**
  * Muthu Browser — Root App Component (Google Chrome Desktop Dark Mode UI Replica)
  *
- * Pixel-Perfect Google Chrome Architecture:
- * - Chrome Dark Mode Tab Strip with trapezoidal active/inactive tabs & window controls
- * - Omnibox toolbar with Back, Forward, Reload, Home, pill input, voice search, bookmark star
- * - Built-in AdBlocker shield counter & Chrome VPN control panel modal
- * - Horizontal bookmarks bar with favicons
- * - Chrome Dark Mode New Tab Page Component inside main viewport
+ * Coordinates:
+ * - Separated `toolbarVisualHeight`, `contentTopOffset`, and `coversContentViewport`
+ *   so overlays, menus, FindBar, AI Side Panel, and Google Auth banner never get clipped
+ *   and never shift unrelated webpage bounds.
+ * - Full internal `muthu://search?q=...` rendering via <AiSearchPage />
+ * - Desktop Google OAuth account settings UI
+ * - WireGuard profile management in VpnModal
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useIpc } from './hooks/useIpc';
 import TabBar from './components/TabBar';
 import AddressBar from './components/AddressBar';
@@ -27,11 +28,30 @@ import AiSearchPage from './components/AiSearchPage';
 import GoogleAuthNotice from './components/GoogleAuthNotice';
 import { isGoogleSignInRejectionUrl } from '../shared/auth-utils';
 
+function parseInternalSearchUrl(rawUrl?: string): { isSearch: boolean; query: string } {
+  if (!rawUrl || !rawUrl.toLowerCase().startsWith('muthu://search')) {
+    return { isSearch: false, query: '' };
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'muthu:' || parsed.hostname.toLowerCase() !== 'search') {
+      return { isSearch: false, query: '' };
+    }
+    return { isSearch: true, query: (parsed.searchParams.get('q') ?? '').trim() };
+  } catch {
+    return { isSearch: false, query: '' };
+  }
+}
+
 const App: React.FC = () => {
   const {
     tabs,
     activeTabId,
     vpnStatus,
+    vpnProfiles,
+    activeVpnProfileId,
+    authStatus,
+    tabSearchStates,
     adBlockStats,
     downloads,
     findMatchInfo,
@@ -47,8 +67,12 @@ const App: React.FC = () => {
     goForward,
     reload,
     stopLoading,
+    setLayout,
     vpnEnable,
     vpnDisable,
+    vpnSelectProfile,
+    vpnSetActiveProfile,
+    vpnRemoveProfile,
     proxyEnable,
     proxyDisable,
     findInPage,
@@ -64,34 +88,54 @@ const App: React.FC = () => {
     respondPermission,
     getSitePrivacyStats,
     toggleSiteShield,
-    aiSearch,
+    executeSearch,
     aiSummarizePage,
-    aiExplainText,
     aiAskQuestion,
     aiExtractPoints,
     runBenchmark,
     openExternalAuth,
+    authSignIn,
+    authRefresh,
+    authSignOut,
   } = useIpc();
 
   const [showFindBar, setShowFindBar] = useState(false);
   const [showVpnModal, setShowVpnModal] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsSection, setSettingsSection] = useState('general');
   const [showAiPanel, setShowAiPanel] = useState(false);
   const [showPrivacyDashboard, setShowPrivacyDashboard] = useState(false);
   const [currentSiteStats, setCurrentSiteStats] = useState<any>(null);
-  const [searchData, setSearchData] = useState<any>(null);
   const [dismissedAuthUrls, setDismissedAuthUrls] = useState<Set<string>>(new Set());
+  const [viewportHeight, setViewportHeight] = useState<number>(() =>
+    typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800
+  );
+
+  // Track window viewport changes cleanly so fixed overlays/panels update visual height
+  useEffect(() => {
+    const onResize = () => {
+      if (window.innerHeight > 0) setViewportHeight(window.innerHeight);
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   // Find active tab
   const activeTab = tabs.find((t) => t.id === activeTabId);
 
-  // Electron owns page content via WebContentsView — never iframe remote sites there
-  // (iframes hit CSP frame-ancestors on sites like chatgpt.com).
+  // Electron owns remote page content via WebContentsView
   const isElectronShell = typeof window !== 'undefined' && Boolean(window.muthuAPI);
 
+  const parsedSearch = useMemo(() => parseInternalSearchUrl(activeTab?.url), [activeTab?.url]);
+  const isSearchTab = parsedSearch.isSearch;
+  const activeTabSearchState =
+    activeTab?.searchState ?? (activeTabId ? tabSearchStates[activeTabId] : undefined);
+
   // Check if active tab is speeddial/newtab page
-  const isSpeedDial = !activeTab || !activeTab.url || activeTab.url === 'speeddial' || activeTab.url === 'about:blank';
+  const isSpeedDial =
+    !isSearchTab &&
+    (!activeTab || !activeTab.url || activeTab.url === 'speeddial' || activeTab.url === 'about:blank');
 
   // Detect whether Google embedded authentication was rejected on the current tab
   const isGoogleAuthRejected = Boolean(
@@ -100,84 +144,90 @@ const App: React.FC = () => {
     !dismissedAuthUrls.has(activeTab.url)
   );
 
-  // Expand toolbar height when VPN modal, menu, or Settings opens, restore to 110px on close
+  // Docked chrome offset (WebContentsView top y-coordinate) stays separate from transient overlays
+  const contentTopOffset = isGoogleAuthRejected ? 154 : 110;
+  const coversContentViewport = showSettings || isSearchTab;
+
   useEffect(() => {
-    if (window.muthuAPI?.setToolbarHeight) {
-      if (showSettings) {
-        window.muthuAPI.setToolbarHeight(window.innerHeight || 800);
-      } else if (showVpnModal) {
-        window.muthuAPI.setToolbarHeight(500);
-      } else if (showPrivacyDashboard) {
-        window.muthuAPI.setToolbarHeight(450);
-      } else if (showMenu) {
-        window.muthuAPI.setToolbarHeight(360);
-      } else if (permissionPrompt) {
-        window.muthuAPI.setToolbarHeight(260);
-      } else if (isGoogleAuthRejected) {
-        window.muthuAPI.setToolbarHeight(154);
-      } else {
-        window.muthuAPI.setToolbarHeight(110);
-      }
+    let requiredVisualHeight = contentTopOffset;
+    if (coversContentViewport || showAiPanel) {
+      requiredVisualHeight = Math.max(contentTopOffset, viewportHeight);
+    } else {
+      if (showVpnModal) requiredVisualHeight = Math.max(requiredVisualHeight, contentTopOffset + 490);
+      if (showPrivacyDashboard) requiredVisualHeight = Math.max(requiredVisualHeight, contentTopOffset + 340);
+      if (showMenu) requiredVisualHeight = Math.max(requiredVisualHeight, contentTopOffset + 290);
+      if (permissionPrompt) requiredVisualHeight = Math.max(requiredVisualHeight, contentTopOffset + 190);
+      if (showFindBar) requiredVisualHeight = Math.max(requiredVisualHeight, contentTopOffset + 60);
     }
-  }, [showSettings, showVpnModal, showMenu, showPrivacyDashboard, permissionPrompt, isGoogleAuthRejected]);
+
+    void setLayout({
+      toolbarVisualHeight: requiredVisualHeight,
+      contentTopOffset,
+      coversContentViewport,
+    });
+  }, [
+    contentTopOffset,
+    coversContentViewport,
+    viewportHeight,
+    showSettings,
+    showVpnModal,
+    showMenu,
+    showPrivacyDashboard,
+    permissionPrompt,
+    showFindBar,
+    showAiPanel,
+    setLayout,
+  ]);
+
+  // Trigger search execution in standalone mode if missing state on a search tab
+  useEffect(() => {
+    if (
+      !isElectronShell &&
+      isSearchTab &&
+      parsedSearch.query &&
+      activeTabId &&
+      (!activeTabSearchState || activeTabSearchState.query !== parsedSearch.query)
+    ) {
+      void executeSearch(parsedSearch.query, activeTabId);
+    }
+  }, [isElectronShell, isSearchTab, parsedSearch.query, activeTabId, activeTabSearchState, executeSearch]);
 
   // ─── Global Keyboard Shortcuts ───────────────────────────────
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Ctrl + T : New Tab
       if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 't') {
         e.preventDefault();
         createTab();
-      }
-      // Ctrl + Shift + T : Reopen Closed Tab
-      else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 't') {
+      } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 't') {
         e.preventDefault();
         restoreClosedTab();
-      }
-      // Ctrl + Shift + N : New Private Tab
-      else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'n') {
+      } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         createPrivateTab();
-      }
-      // Ctrl + W : Close Active Tab
-      else if (e.ctrlKey && e.key.toLowerCase() === 'w') {
+      } else if (e.ctrlKey && e.key.toLowerCase() === 'w') {
         e.preventDefault();
         if (activeTabId) closeTab(activeTabId);
-      }
-      // Ctrl + F : Find in Page
-      else if (e.ctrlKey && e.key.toLowerCase() === 'f') {
+      } else if (e.ctrlKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         setShowFindBar((prev) => !prev);
-      }
-      // Ctrl + L : Focus Address Bar
-      else if (e.ctrlKey && e.key.toLowerCase() === 'l') {
+      } else if (e.ctrlKey && e.key.toLowerCase() === 'l') {
         e.preventDefault();
         const input = document.getElementById('url-input') as HTMLInputElement | null;
         input?.focus();
         input?.select();
-      }
-      // Ctrl + R / F5 : Reload
-      else if ((e.ctrlKey && e.key.toLowerCase() === 'r') || e.key === 'F5') {
+      } else if ((e.ctrlKey && e.key.toLowerCase() === 'r') || e.key === 'F5') {
         e.preventDefault();
         reload();
-      }
-      // F12 : DevTools
-      else if (e.key === 'F12') {
+      } else if (e.key === 'F12') {
         e.preventDefault();
         toggleDevTools();
-      }
-      // Ctrl + Plus : Zoom In
-      else if (e.ctrlKey && (e.key === '=' || e.key === '+')) {
+      } else if (e.ctrlKey && (e.key === '=' || e.key === '+')) {
         e.preventDefault();
         zoomIn();
-      }
-      // Ctrl + Minus : Zoom Out
-      else if (e.ctrlKey && e.key === '-') {
+      } else if (e.ctrlKey && e.key === '-') {
         e.preventDefault();
         zoomOut();
-      }
-      // Ctrl + 0 : Zoom Reset
-      else if (e.ctrlKey && e.key === '0') {
+      } else if (e.ctrlKey && e.key === '0') {
         e.preventDefault();
         zoomReset();
       }
@@ -187,11 +237,27 @@ const App: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [activeTabId, createTab, createPrivateTab, closeTab, restoreClosedTab, reload, zoomIn, zoomOut, zoomReset, toggleDevTools]);
 
+  const openAccountSettings = () => {
+    setShowMenu(false);
+    setShowVpnModal(false);
+    setShowPrivacyDashboard(false);
+    setSettingsSection('account');
+    setShowSettings(true);
+  };
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100vh', overflow: 'hidden' }}>
+    <div
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        width: '100%',
+        height: '100vh',
+        overflow: 'hidden',
+        ['--chrome-content-top' as string]: `${contentTopOffset}px`,
+      }}
+    >
       {/* Chrome Top Toolbar Frame */}
       <div className="app-shell">
-        {/* ── 1. Chrome Tab Strip ── */}
         <TabBar
           tabs={tabs.length > 0 ? tabs : [{ id: 'tab-1', url: 'speeddial', title: 'New Tab', favicon: '', status: 'active', isLoading: false, canGoBack: false, canGoForward: false, isPrivate: false }]}
           activeTabId={activeTabId || 'tab-1'}
@@ -201,7 +267,6 @@ const App: React.FC = () => {
           onNewPrivateTab={() => createPrivateTab()}
         />
 
-        {/* ── 2. Chrome Omnibox & Navigation Row ── */}
         <div className="toolbar-row">
           <AddressBar
             url={activeTab?.url ?? ''}
@@ -212,6 +277,7 @@ const App: React.FC = () => {
             isPrivate={activeTab?.isPrivate}
             adBlockStats={adBlockStats}
             vpnStatus={vpnStatus}
+            authStatus={authStatus}
             downloads={downloads}
             onNavigate={navigateTo}
             onBack={goBack}
@@ -224,6 +290,7 @@ const App: React.FC = () => {
               setShowPrivacyDashboard(false);
               setShowVpnModal((prev) => !prev);
             }}
+            onOpenAccountSettings={openAccountSettings}
             onMenuClick={() => {
               setShowVpnModal(false);
               setShowPrivacyDashboard(false);
@@ -248,10 +315,8 @@ const App: React.FC = () => {
           />
         </div>
 
-        {/* ── 3. Chrome Horizontal Bookmarks Bar ── */}
         <BookmarksBar onNavigate={navigateTo} />
 
-        {/* ── 4. Trusted Google Sign-In Assistance Notice ── */}
         {isGoogleAuthRejected && activeTab?.url && (
           <GoogleAuthNotice
             url={activeTab.url}
@@ -267,7 +332,7 @@ const App: React.FC = () => {
         )}
       </div>
 
-      {/* ── Interactive Permission Request Prompt ── */}
+      {/* Interactive Permission Request Prompt */}
       {permissionPrompt && (
         <PermissionPrompt
           prompt={permissionPrompt}
@@ -275,7 +340,7 @@ const App: React.FC = () => {
         />
       )}
 
-      {/* ── 4. Chrome Dropdown Menu (3-dot ⋮) ── */}
+      {/* Chrome Dropdown Menu (3-dot ⋮) */}
       <BrowserMenu
         isOpen={showMenu}
         onClose={() => setShowMenu(false)}
@@ -289,6 +354,7 @@ const App: React.FC = () => {
         }}
         onSettings={() => {
           setShowMenu(false);
+          setSettingsSection('general');
           setShowSettings(true);
         }}
         onFindInPage={() => {
@@ -301,16 +367,31 @@ const App: React.FC = () => {
         zoomLevel={settings.zoomLevel}
       />
 
-      {/* ── 5. Main Viewport ──
-          Electron: empty (WebContentsView paints below the 110px toolbar).
-          Standalone Vite/Chrome: New Tab page or proxied iframe viewport. */}
-      {isElectronShell ? null : isSpeedDial ? (
-        <ChromeNewTabPage onNavigate={navigateTo} />
-      ) : (
-        <WebPreviewCard url={activeTab!.url} title={activeTab!.title} onNavigate={navigateTo} />
+      {/* Active Search Page (`muthu://search?q=...`) */}
+      {isSearchTab && (
+        <AiSearchPage
+          query={parsedSearch.query}
+          searchState={activeTabSearchState}
+          onSearchSubmit={(nextQuery) => navigateTo(`muthu://search?q=${encodeURIComponent(nextQuery)}`)}
+          onRetry={() => {
+            if (parsedSearch.query) {
+              void executeSearch(parsedSearch.query, activeTabId || undefined);
+            }
+          }}
+          onNavigate={navigateTo}
+        />
       )}
 
-      {/* ── 6. Find in Page Overlay ── */}
+      {/* Main Viewport Fallback for standalone web preview mode */}
+      {!isSearchTab && !isElectronShell && (
+        isSpeedDial ? (
+          <ChromeNewTabPage onNavigate={navigateTo} />
+        ) : (
+          <WebPreviewCard url={activeTab!.url} title={activeTab!.title} onNavigate={navigateTo} />
+        )
+      )}
+
+      {/* Find in Page Overlay */}
       {showFindBar && (
         <FindBar
           matchInfo={findMatchInfo}
@@ -322,16 +403,16 @@ const App: React.FC = () => {
         />
       )}
 
-      {/* ── 7. Per-Site Privacy Dashboard ── */}
+      {/* Per-Site Privacy Dashboard */}
       {showPrivacyDashboard && (
         <PrivacyDashboard
           stats={currentSiteStats || {
-            domain: activeTab?.url ? new URL(activeTab.url.startsWith('http') ? activeTab.url : 'https://example.com').hostname : 'current-site',
+            domain: activeTab?.url && activeTab.url.startsWith('http') ? new URL(activeTab.url).hostname : 'current-site',
             adsBlocked: adBlockStats.totalBlocked,
             trackersBlocked: 0,
             thirdPartyBlocked: 0,
             cookiesBlocked: 0,
-            shieldEnabled: true
+            shieldEnabled: true,
           }}
           url={activeTab?.url || ''}
           onToggleShield={toggleSiteShield}
@@ -339,10 +420,15 @@ const App: React.FC = () => {
         />
       )}
 
-      {/* ── 8. Chrome VPN / WireGuard & Proxy Control Panel Modal ── */}
+      {/* Network Privacy / WireGuard & Proxy Modal */}
       {showVpnModal && vpnStatus && (
         <VpnModal
           status={vpnStatus}
+          profiles={vpnProfiles}
+          activeProfileId={activeVpnProfileId}
+          onSelectProfileFile={vpnSelectProfile}
+          onSetActiveProfile={vpnSetActiveProfile}
+          onRemoveProfile={vpnRemoveProfile}
           onEnable={vpnEnable}
           onDisable={vpnDisable}
           onEnableProxy={proxyEnable}
@@ -351,7 +437,7 @@ const App: React.FC = () => {
         />
       )}
 
-      {/* ── 9. AI Assistant Side Panel ── */}
+      {/* AI Assistant Side Panel */}
       <AiSidePanel
         pageTitle={activeTab?.title || 'Current Page'}
         pageUrl={activeTab?.url || ''}
@@ -362,10 +448,15 @@ const App: React.FC = () => {
         onExtractPoints={aiExtractPoints}
       />
 
-      {/* ── 10. Full Personalize Settings Page ── */}
+      {/* Full Settings Page */}
       {showSettings && (
         <SettingsPage
           settings={settings}
+          initialSection={settingsSection}
+          authStatus={authStatus}
+          onAuthSignIn={authSignIn}
+          onAuthRefresh={authRefresh}
+          onAuthSignOut={authSignOut}
           onSettingChange={updateSetting}
           onClearBrowsingData={clearBrowsingData}
           onClose={() => setShowSettings(false)}

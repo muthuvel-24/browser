@@ -232,7 +232,7 @@ export function getSpeedDialHtml(): string {
         <svg class="search-icon" viewBox="0 0 24 24">
           <path d="M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/>
         </svg>
-        <input type="text" id="searchInput" class="search-input" placeholder="Search Google or type a URL" autofocus autocomplete="off" />
+        <input type="text" id="searchInput" class="search-input" placeholder="Search with Muthu Search or type a URL" autofocus autocomplete="off" />
         <div class="search-actions">
           <button type="button" class="action-mic-btn" title="Search by voice" onclick="triggerVoice()">
             <svg viewBox="0 0 24 24">
@@ -327,8 +327,8 @@ export function getSpeedDialHtml(): string {
 
     function triggerVoice() {
       const q = prompt('Voice Search:');
-      if (q) {
-        window.location.href = 'https://www.google.com/search?q=' + encodeURIComponent(q);
+      if (q && q.trim()) {
+        window.location.href = 'muthu://search?q=' + encodeURIComponent(q.trim());
       }
     }
 
@@ -339,10 +339,12 @@ export function getSpeedDialHtml(): string {
 
       if (q.startsWith('http://') || q.startsWith('https://')) {
         window.location.href = q;
-      } else if (q.includes('.') && !q.includes(' ')) {
+      } else if (/^localhost(:\d+)?(\/\S*)?$/i.test(q)) {
+        window.location.href = 'http://' + q;
+      } else if (/^[\w-]+(\.[\w-]+)+(:\d+)?(\/\S*)?$/.test(q) && !q.includes(' ')) {
         window.location.href = 'https://' + q;
       } else {
-        window.location.href = 'https://www.google.com/search?q=' + encodeURIComponent(q);
+        window.location.href = 'muthu://search?q=' + encodeURIComponent(q);
       }
     }
 

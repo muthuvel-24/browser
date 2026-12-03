@@ -1,6 +1,6 @@
 .permission-prompt-card {
   position: absolute;
-  top: 76px;
+  top: calc(var(--chrome-content-top, 110px) - 24px);
   left: 120px;
   z-index: 10000;
   width: 330px;

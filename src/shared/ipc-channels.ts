@@ -39,13 +39,17 @@ export const IPC = {
   DOWNLOAD_GET_LIST: 'download:get-list',
 
   // ─── VPN / Proxy ──────────────────────────────────────────────
-  VPN_ENABLE:        'vpn:enable',
-  VPN_DISABLE:       'vpn:disable',
-  VPN_GET_STATUS:    'vpn:get-status',
-  VPN_CHECK_IP:      'vpn:check-ip',
-  VPN_STATUS_CHANGED:'vpn:status-changed', // main → renderer
-  PROXY_ENABLE:      'proxy:enable',
-  PROXY_DISABLE:     'proxy:disable',
+  VPN_ENABLE:             'vpn:enable',
+  VPN_DISABLE:            'vpn:disable',
+  VPN_GET_STATUS:         'vpn:get-status',
+  VPN_CHECK_IP:           'vpn:check-ip',
+  VPN_STATUS_CHANGED:     'vpn:status-changed', // main → renderer
+  VPN_SELECT_PROFILE:     'vpn:select-profile',
+  VPN_LIST_PROFILES:      'vpn:list-profiles',
+  VPN_SET_ACTIVE_PROFILE: 'vpn:set-active-profile',
+  VPN_REMOVE_PROFILE:     'vpn:remove-profile',
+  PROXY_ENABLE:           'proxy:enable',
+  PROXY_DISABLE:          'proxy:disable',
 
   // ─── Ad Blocker ───────────────────────────────────────────────
   ADBLOCK_GET_STATS: 'adblock:get-stats',
@@ -99,6 +103,12 @@ export const IPC = {
   AUTH_REFRESH_TOKEN:    'auth:refresh-token',
   AUTH_SIGN_OUT:         'auth:sign-out',
   AUTH_OPEN_EXTERNAL:    'auth:open-external',
+  AUTH_STATUS_CHANGED:   'auth:status-changed', // main → renderer
+
+  // ─── Search & Layout ──────────────────────────────────────────
+  SEARCH_EXECUTE:        'search:execute',
+  SEARCH_STATE_UPDATED:  'search:state-updated', // main → renderer
+  LAYOUT_UPDATE:         'layout:update',
 } as const;
 
 /** Type-safe channel name type */

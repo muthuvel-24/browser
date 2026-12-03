@@ -13,24 +13,44 @@
  * 9. Real Memory Metrics Structure (OS physical RAM, renderer separation, pressure evaluation)
  */
 
-import { isAllowedScheme, normalizeUrl, stripTrackingParams, isAuthOrPopup } from './url-utils.js';
+import {
+  isAllowedScheme,
+  normalizeUrl,
+  resolveNavigationTarget,
+  parseMuthuSearchUrl,
+  buildSearchTargetUrl,
+  stripTrackingParams,
+  isAuthOrPopup,
+} from './url-utils.js';
 import { sanitizeFilename, isDangerousExtension, isHomographDomain, isSafeNavigation, isSafeExternalProtocol } from './security-manager.js';
 import { parseDomain, getBaseDomain, isIpv4, isIpv6 } from './domain-utils.js';
-import { SearchClient } from './search-client.js';
+import { SearchClient, resolveConfiguredSearchApiUrl } from './search-client.js';
 import { PermissionManager } from './permission-manager.js';
 import { PrivacyEngine } from './privacy-engine.js';
 import { AdBlockEngine } from './adblock-engine.js';
-import { VpnController } from './vpn-controller.js';
-import { ProxyManager, protocolToNetworkMode } from './proxy-manager.js';
+import {
+  VpnController,
+  parseAndValidateWireGuardConfig,
+  redactSensitiveVpnText,
+  deriveWireGuardServiceBase,
+} from './vpn-controller.js';
+import {
+  ProxyManager,
+  protocolToNetworkMode,
+  verifyProxyProbeResponse,
+  isValidIpAddress,
+} from './proxy-manager.js';
 import { AiClient } from './ai-client.js';
 import {
   isAuthorizedIpcSender,
   isValidSettingKey,
   validateSettingValue,
   clampToolbarHeight,
+  validateLayoutRequest,
   validatePermissionParams,
 } from './ipc-auth.js';
 import { GoogleOAuthService, SafeStorageTokenStore } from './google-oauth-service.js';
+import { DEFAULT_SETTINGS } from './settings-types.js';
 import { isApprovedGoogleAuthUrl } from '../shared/auth-utils.js';
 import path from 'path';
 import os from 'os';
@@ -63,9 +83,16 @@ async function runAllTests(): Promise<void> {
   assert(isAllowedScheme('https://www.google.com'), 'Allow valid https: URI scheme');
   assert(isAllowedScheme('http://localhost:5174'), 'Allow valid http: URI scheme');
 
+  assert(isAllowedScheme('muthu://search?q=hello'), 'Allow internal muthu://search URI scheme');
+  assert(!isAllowedScheme('muthu://evil/action'), 'Block unapproved muthu:// hosts');
+
   const nav1 = normalizeUrl('javascript:alert("xss")');
-  assert(nav1.includes('google.com/search?q='), 'Convert javascript: scheme to safe search query');
+  assert(nav1.startsWith('muthu://search?q='), 'Convert javascript: scheme to safe default Muthu Search route');
   assert(normalizeUrl('  https://github.com  ') === 'https://github.com/', 'Trim and accept clean https URL');
+  assert(DEFAULT_SETTINGS.searchEngine === 'muthu', 'Default search engine setting is muthu hybrid backend');
+  assert(resolveNavigationTarget('hybrid pgvector search') === 'muthu://search?q=hybrid%20pgvector%20search', 'Route plain queries to muthu://search by default');
+  assert(resolveNavigationTarget('hybrid pgvector search', 'duckduckgo').startsWith('https://duckduckgo.com/?q='), 'Honor explicit alternate search engine setting');
+  assert(parseMuthuSearchUrl('muthu://search?q=privacy%20mode').query === 'privacy mode', 'Parse internal muthu://search query accurately');
 
   // Tracking Parameter Stripping
   const trackedUrl = 'https://example.com/page?utm_source=facebook&fbclid=12345&keep=true';
@@ -129,17 +156,47 @@ async function runAllTests(): Promise<void> {
   assert(SearchClient.isSearchQuery('wikipedia.org/wiki/Main_Page') === false, 'Classify domain path as direct navigation');
   assert(SearchClient.isSearchQuery('localhost:3000') === false, 'Classify localhost as direct navigation');
 
-  const searchClient = new SearchClient();
-  const searchResult = await searchClient.search('privacy browser architecture');
-  assert(Boolean(searchResult.aiAnswer && searchResult.aiAnswer.text), 'Return search retrieval summary notice');
-  assert(searchResult.aiAnswer.synthesized === false, '[Priority 3] Honest: offline fallback sets aiAnswer.synthesized = false (no fabricated AI answer)');
-  assert(searchResult.aiAnswer.citations.length === 0, '[Priority 3] Honest: offline fallback never fabricates synthetic citations');
-  assert(searchResult.sources.length > 0, 'Return matched reference sources from local search index');
-  assert(searchResult.vectorSearchUsed === false, '[Priority 3] Honest: local TF-IDF sets vectorSearchUsed = false');
-  assert(searchResult.webResults.every((r) => r.vectorScore === null), '[Priority 3] Honest: local TF-IDF leaves vectorScore = null instead of mislabeling keyword math as vector similarity');
-  assert(searchResult.searchMode === 'offline_local_tfidf_only', '[Priority 3] Explicitly label offline local search mode');
-  assert(searchResult.isOfflineFallback === true, 'Explicitly flag offline fallback when backend cluster is not running');
-  assert(searchResult.backendStatus === 'offline', 'State backend offline status honestly');
+  const offlineClient = new SearchClient('http://127.0.0.1:1/api/v1/search');
+  const offlineResult = await offlineClient.search('privacy browser architecture');
+  assert(offlineResult.aiAnswer.synthesized === false, 'Offline backend sets aiAnswer.synthesized = false');
+  assert(offlineResult.aiAnswer.citations.length === 0, 'Offline backend never fabricates synthetic citations');
+  assert(offlineResult.sources.length === 0 && offlineResult.webResults.length === 0, 'Offline backend returns zero fabricated demo results');
+  assert(offlineResult.keywordSearchUsed === false && offlineResult.vectorSearchUsed === false, 'Offline backend does not falsely claim search ran');
+  assert(offlineResult.searchMode === 'backend_unavailable', 'Explicitly label backend_unavailable when search backend cannot be reached');
+  assert(offlineResult.isOfflineFallback === true && offlineResult.backendStatus === 'offline', 'Report offline backendStatus honestly');
+
+  // [REAL LOOPBACK HTTP SERVER]: Live SearchClient integration against backend API
+  const liveSearchServer = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const q = reqUrl.searchParams.get('q') || '';
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      query: q,
+      aiAnswer: { text: `Retrieved 1 indexed result(s) for ${q}.`, citations: [], hasSufficientEvidence: false, synthesized: false },
+      sources: [{ id: 's1', title: 'Muthu Search Live Doc', url: 'https://example.org/doc', domain: 'example.org', snippet: 'Live backend hit', score: 0.91 }],
+      webResults: [{ title: 'Muthu Search Live Doc', url: 'https://example.org/doc', snippet: 'Live backend hit', domain: 'example.org', bm25Score: 0.5, vectorScore: 0.89, relevanceScore: 0.91, finalRank: 1 }],
+      relatedQueries: [],
+      searchMode: 'hybrid_rrf',
+      keywordSearchUsed: true,
+      vectorSearchUsed: true,
+    }));
+  });
+  const searchPort = await new Promise<number>((resolve) => {
+    liveSearchServer.listen(0, '127.0.0.1', () => {
+      const addr = liveSearchServer.address();
+      resolve(typeof addr === 'object' && addr ? addr.port : 0);
+    });
+  });
+  try {
+    const onlineClient = new SearchClient(`http://127.0.0.1:${searchPort}/api/v1/search`);
+    const onlineResult = await onlineClient.search('hybrid pgvector');
+    assert(onlineResult.backendStatus === 'online' && onlineResult.isOfflineFallback === false, 'SearchClient reports online when live backend responds');
+    assert(onlineResult.sources.length === 1 && onlineResult.sources[0].title === 'Muthu Search Live Doc', 'SearchClient returns real backend results');
+    assert(onlineResult.searchMode === 'hybrid_rrf' && onlineResult.vectorSearchUsed === true, 'SearchClient preserves backend searchMode and vectorSearchUsed');
+    assert(resolveConfiguredSearchApiUrl().startsWith('http'), 'resolveConfiguredSearchApiUrl resolves valid HTTP backend config');
+  } finally {
+    await new Promise<void>((resolve) => liveSearchServer.close(() => resolve()));
+  }
 
   // ─── 4. Permission Manager (Allow / Ask / Block) ───────────────
   console.log('\n--- 4. Permission Manager (Allow / Ask / Block) ---');
@@ -198,14 +255,19 @@ async function runAllTests(): Promise<void> {
   assert(unverifiedProxyStatus.state === 'error' && unverifiedProxyStatus.verified === false, '[Priority 2] Never claim connected when no managed Electron session is available to probe');
   assert(vpnCtrl.getStatus().proxyInfo?.port === 9050, 'Store and reflect proxy port');
 
-  // Register managed session whose reachability probe succeeds
+  // Register managed session whose reachability probe returns valid JSON + IP
   let vpnCtrlAppliedRule = '';
   vpnCtrl.registerSession({
     setProxy: async (cfg: { proxyRules: string }) => { vpnCtrlAppliedRule = cfg.proxyRules; },
     clearHostResolverCache: async () => {},
     clearAuthCache: async () => {},
     resolveProxy: async () => vpnCtrlAppliedRule ? `PROXY ${vpnCtrlAppliedRule.replace(/^https?:\/\//, '')}` : 'DIRECT',
-    fetch: async () => ({ ok: true, status: 204 }),
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ip: '198.51.100.44' }),
+      json: async () => ({ ip: '198.51.100.44' }),
+    }),
   } as any);
   const httpsProxyStatus = await vpnCtrl.setProxy({ protocol: 'https', host: 'proxy.internal', port: 8443 });
   assert(httpsProxyStatus.state === 'connected' && httpsProxyStatus.verified === true, '[Priority 2] Reports connected ONLY after managed session reachability check succeeds');
@@ -371,7 +433,9 @@ async function runAllTests(): Promise<void> {
           res.on('data', (chunk) => { data += chunk; });
           res.on('end', () => {
             resolve({
-              ok: res.statusCode === 200,
+              ok: (res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300,
+              status: res.statusCode ?? 500,
+              text: async () => data,
               json: async () => JSON.parse(data),
             });
           });
@@ -420,7 +484,10 @@ async function runAllTests(): Promise<void> {
   // Verify status reporting distinguishes reachable vs failed state (Gate 2)
   const failedCheck = await realNetProxyMgr.checkIp();
   assert(failedCheck.ip === 'Proxy Unreachable', 'Status reporting distinguishes failed proxy state as Proxy Unreachable');
-  assert(failedCheck.status.includes('Connection Failed'), 'Status reporting reflects Connection Failed upon socket refusal');
+  assert(
+    failedCheck.status.includes('Verification Failed') && failedCheck.status.includes('fail-closed'),
+    'Status reporting reflects strict verification failure and fail-closed state upon socket refusal'
+  );
 
   delete process.env.MUTHU_PROXY_US;
 
@@ -470,6 +537,8 @@ async function runAllTests(): Promise<void> {
       '[Priority 1 Live Electron] OS-backed safeStorage token encryption verified');
     assert(electronOutput.includes('Sandboxed webpage lacks muthuAPI/Node globals and cannot trigger muthu-action: navigation'),
       '[Priority 5 Live Electron] Webpage sandbox isolates muthuAPI and blocks muthu-action: scheme');
+    assert(electronOutput.includes('Live Chromium session fetch preserves HTTP 403 & raw HTML status for strict response verification'),
+      '[Issue 3 Live Electron] Chromium session surfaces 403/HTML statuses for strict proxy validation');
   }
 
   // ─── 7. AI Client Privacy & Prompt Injection Defense ───────────
@@ -967,6 +1036,251 @@ async function runAllTests(): Promise<void> {
   // User-Agent Chromium version alignment (no arbitrary version spoofing)
   const actualChromiumVersion = process.versions.chrome || '130.0.6723.191';
   assert(typeof actualChromiumVersion === 'string' && actualChromiumVersion.length > 0, 'Runtime reports valid Chromium engine version');
+
+  // ─── 12. Strict Proxy Response Validation & Rejection Tests ───────
+  console.log('\n--- 12. Proxy Probe Validation & Rejection Boundaries ---');
+  assert(isValidIpAddress('203.0.113.10') === true, 'Accept valid IPv4 literal');
+  assert(isValidIpAddress('2001:4860:4860::8888') === true, 'Accept valid compressed IPv6 literal');
+  assert(isValidIpAddress('999.0.0.1') === false, 'Reject out-of-range IPv4 literal');
+  assert(isValidIpAddress(':::') === false, 'Reject malformed IPv6 literal');
+
+  for (const statusCode of [400, 401, 403, 404, 407, 500, 502]) {
+    const resCheck = await verifyProxyProbeResponse({
+      status: statusCode,
+      ok: false,
+      text: async () => JSON.stringify({ ip: '198.51.100.1' }),
+    } as unknown as Response);
+    assert(resCheck.ok === false, `[Issue 3] Reject non-2xx HTTP ${statusCode} during proxy verification`);
+  }
+
+  assert((await verifyProxyProbeResponse({ status: 204, ok: true, text: async () => '' } as unknown as Response)).ok === false,
+    '[Issue 3] Reject HTTP 204 empty response body without JSON IP');
+  assert((await verifyProxyProbeResponse({ status: 200, ok: true, text: async () => '<html>Portal Login</html>' } as unknown as Response)).ok === false,
+    '[Issue 3] Reject HTTP 200 HTML portal response');
+  assert((await verifyProxyProbeResponse({ status: 200, ok: true, text: async () => JSON.stringify({ ip: '203.0.113.1', error: 'blocked' }) } as unknown as Response)).ok === false,
+    '[Issue 3] Reject HTTP 200 JSON payload containing explicit error field');
+  assert((await verifyProxyProbeResponse({ status: 200, ok: true, text: async () => JSON.stringify({ status: 'ok' }) } as unknown as Response)).ok === false,
+    '[Issue 3] Reject HTTP 200 JSON response missing ip field');
+  assert((await verifyProxyProbeResponse({ status: 200, ok: true, text: async () => JSON.stringify({ ip: 'not-an-ip' }) } as unknown as Response)).ok === false,
+    '[Issue 3] Reject HTTP 200 JSON response with invalid ip string');
+  assert((await verifyProxyProbeResponse({ status: 200, ok: true, text: async () => JSON.stringify({ ip: '203.0.113.42' }) } as unknown as Response)).ok === true,
+    '[Issue 3] Accept clean HTTP 200 JSON response with valid IP');
+
+  // Verify ProxyManager.enable & checkIp stay in error + fail-closed on HTTP 407 Proxy Auth Required
+  let failClosedRule407 = '';
+  const mgr407 = new ProxyManager();
+  await mgr407.applyToSession({
+    setProxy: async (cfg: { proxyRules: string }) => { failClosedRule407 = cfg.proxyRules; },
+    clearHostResolverCache: async () => {},
+    clearAuthCache: async () => {},
+    resolveProxy: async () => `PROXY ${failClosedRule407.replace(/^http:\/\//, '')}`,
+    fetch: async () => ({
+      ok: false,
+      status: 407,
+      text: async () => 'Proxy Authentication Required',
+    }),
+  } as any);
+  const status407 = await mgr407.enableCustomProxy({ protocol: 'http', host: '127.0.0.1', port: 8888 });
+  assert(status407.state === 'error' && status407.verified === false, '[Issue 3] HTTP 407 never transitions proxy state to connected');
+  assert(failClosedRule407 === 'http://127.0.0.1:8888' && mgr407.isEnabled() === true, '[Issue 3] Fail-closed rule retained on HTTP 407 error');
+
+  // ─── 13. WireGuard Profile Validation, Secret Redaction & Service Lifecycle ─
+  console.log('\n--- 13. WireGuard Profile Validation & Service Lifecycle ---');
+  const validPrivateKey = 'cGFzc3dvcmRfMTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM=';
+  const validPublicKey = 'dGVzdF9wdWJsaWNfa2V5XzEyMzQ1Njc4OTAxMjM0NTY=';
+  const validConf = `[Interface]\nPrivateKey = ${validPrivateKey}\nAddress = 10.7.0.2/32\nDNS = 1.1.1.1\n\n[Peer]\nPublicKey = ${validPublicKey}\nEndpoint = 198.51.100.99:51820\nAllowedIPs = 0.0.0.0/0\n`;
+
+  const parsedWg = parseAndValidateWireGuardConfig(validConf);
+  assert(parsedWg.endpointHost === '198.51.100.99' && parsedWg.endpointPort === 51820, '[Issue 1] Parse WireGuard endpoint host and port cleanly');
+
+  const redacted = redactSensitiveVpnText(`Error in config: PrivateKey = ${validPrivateKey}`);
+  assert(!redacted.includes(validPrivateKey) && redacted.includes('[REDACTED]'), '[Issue 1] Redact private keys from WireGuard diagnostics');
+
+  let rejectedPreUp = false;
+  try {
+    parseAndValidateWireGuardConfig(validConf + 'PreUp = calc.exe\n');
+  } catch (err: any) {
+    rejectedPreUp = String(err.message).includes('PreUp');
+  }
+  assert(rejectedPreUp, '[Issue 1 Security] Reject dangerous PreUp/PostUp command execution hooks in .conf profile');
+
+  const wgTempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'muthu-wg-test-'));
+  try {
+    const fakeBinDir = path.join(wgTempRoot, 'bin');
+    const profilesStoreDir = path.join(wgTempRoot, 'profiles');
+    const dropDir = path.join(wgTempRoot, 'user-downloads');
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    fs.mkdirSync(dropDir, { recursive: true });
+    fs.writeFileSync(path.join(fakeBinDir, process.platform === 'win32' ? 'wireguard.exe' : 'wireguard'), 'stub');
+    fs.writeFileSync(path.join(fakeBinDir, process.platform === 'win32' ? 'wg.exe' : 'wg'), 'stub');
+
+    const userConfPath = path.join(dropDir, 'office-tunnel.conf');
+    fs.writeFileSync(userConfPath, validConf, 'utf8');
+
+    // A) Running service WITHOUT peer handshake must fail cleanly and clean up service!
+    const commandsNoHandshake: string[] = [];
+    const wgControllerNoHs = new VpnController({
+      profilesDir: profilesStoreDir,
+      additionalSearchPaths: [fakeBinDir],
+      handshakeTimeoutMs: 400,
+      serviceTimeoutMs: 400,
+      connectivityChecker: async () => ({ ok: true, detail: '203.0.113.99' }),
+      execCommand: async (file, args) => {
+        commandsNoHandshake.push(`${path.basename(file)} ${args.join(' ')}`);
+        if (file.endsWith('sc.exe') || file.endsWith('sc')) {
+          if (args[0] === 'query') {
+            return {
+              code: 0,
+              stdout: commandsNoHandshake.some((c) => c.includes('/installtunnelservice')) &&
+                      !commandsNoHandshake.some((c) => c.includes('/uninstalltunnelservice'))
+                ? 'STATE              : 4  RUNNING'
+                : 'FAILED 1060: The specified service does not exist as an installed service.',
+              stderr: '',
+            };
+          }
+        }
+        if (file.includes('wg')) {
+          // Handshake column (index 4) = 0 -> NO handshake completed!
+          return { code: 0, stdout: 'iface\n' + `${validPublicKey}\t(none)\t198.51.100.99:51820\t0.0.0.0/0\t0\t0\t120\toff`, stderr: '' };
+        }
+        return { code: 0, stdout: 'ok', stderr: '' };
+      },
+    });
+
+    const imported = wgControllerNoHs.importProfile(userConfPath);
+    assert(imported.profile.serviceName === `WireGuardTunnel$${imported.profile.serviceBase}`, '[Issue 1] Derive consistent WireGuard service name from profile');
+    const manifestJson = fs.readFileSync(path.join(profilesStoreDir, 'profiles.json'), 'utf8');
+    assert(!manifestJson.includes(validPrivateKey), '[Issue 1 Security] Profile metadata index never stores PrivateKey');
+
+    const statusNoHs = await wgControllerNoHs.connectVpn('us-east', { profileId: imported.profile.id });
+    assert(statusNoHs.state === 'error' && statusNoHs.verified === false, '[Issue 1] Running service WITHOUT WireGuard handshake MUST NOT report connected');
+    assert(statusNoHs.handshakeVerified === false, '[Issue 1] Expose handshakeVerified = false distinctly from running service');
+    assert(commandsNoHandshake.some((c) => c.includes(`/uninstalltunnelservice ${imported.profile.serviceBase}`)),
+      '[Issue 1] Tear down consistent service identifier on handshake failure');
+
+    // B) Elevation detection on UAC denial (ERROR 5 / Access is denied)
+    const wgControllerElevation = new VpnController({
+      profilesDir: profilesStoreDir,
+      additionalSearchPaths: [fakeBinDir],
+      execCommand: async (_file, args) => {
+        if (args[0] === 'query') return { code: 1060, stdout: '1060', stderr: '' };
+        return { code: 5, stdout: '', stderr: 'Access is denied.' };
+      },
+    });
+    const elevRes = await wgControllerElevation.connectVpn('us-east', { profileId: imported.profile.id });
+    assert(elevRes.requiresElevation === true && elevRes.state === 'error', '[Issue 1] Detect Administrator/UAC requirement without bypassing OS permissions');
+
+    // C) Full verified tunnel lifecycle: RUNNING service + non-zero handshake + connectivity OK -> shutdown cleans exact service
+    const commandsFull: string[] = [];
+    let installedService = '';
+    const wgControllerOk = new VpnController({
+      profilesDir: profilesStoreDir,
+      additionalSearchPaths: [fakeBinDir],
+      handshakeTimeoutMs: 1000,
+      serviceTimeoutMs: 1000,
+      connectivityChecker: async () => ({ ok: true, detail: 'Tunnel egress IP 198.51.100.77' }),
+      execCommand: async (file, args) => {
+        commandsFull.push(`${path.basename(file)} ${args.join(' ')}`);
+        if (args[0] === '/installtunnelservice') {
+          installedService = `WireGuardTunnel$${path.basename(args[1], '.conf')}`;
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (args[0] === '/uninstalltunnelservice') {
+          if (installedService === `WireGuardTunnel$${args[1]}`) installedService = '';
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (file.endsWith('sc.exe') && args[0] === 'query') {
+          return installedService === args[1]
+            ? { code: 0, stdout: 'STATE              : 4  RUNNING', stderr: '' }
+            : { code: 1060, stdout: 'does not exist as an installed service', stderr: '' };
+        }
+        if (file.includes('wg')) {
+          return { code: 0, stdout: `iface\n${validPublicKey}\t(none)\t198.51.100.99:51820\t0.0.0.0/0\t1730000000\t2048\t1024\t25`, stderr: '' };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    });
+
+    const connectedStatus = await wgControllerOk.connectVpn('us-east', { profileId: imported.profile.id });
+    assert(connectedStatus.state === 'connected' && connectedStatus.verified === true, '[Issue 1] Verified WireGuard service + handshake + connectivity transitions to connected');
+    assert(connectedStatus.serviceRunning === true && connectedStatus.handshakeVerified === true && connectedStatus.connectivityVerified === true,
+      '[Issue 1] All three verification flags (service, handshake, connectivity) tracked cleanly');
+    assert(connectedStatus.tunnelInfo.serviceName === `WireGuardTunnel$${imported.profile.serviceBase}`,
+      '[Issue 1] Install matches exact expected service name');
+
+    await wgControllerOk.shutdown();
+    assert(installedService === '', '[Issue 1] shutdown()/disconnectVpn() uninstalls the exact active WireGuard service cleanly');
+  } finally {
+    fs.rmSync(wgTempRoot, { recursive: true, force: true });
+  }
+
+  // ─── 14. OAuth Account Profile Claims, Persistence & Status Broadcast ─
+  console.log('\n--- 14. OAuth Claims Extraction, Broadcast & Restart Restoration ---');
+  const oauthClaimDir = fs.mkdtempSync(path.join(os.tmpdir(), 'muthu-oauth-claims-'));
+  try {
+    const idPayload = Buffer.from(JSON.stringify({ email: 'alice@example.com', name: 'Alice Developer', sub: '123456' })).toString('base64url');
+    const mockIdToken = `eyJhbGciOiJSUzI1NiJ9.${idPayload}.sig`;
+    let emittedStatusCount = 0;
+    const sharedSafeStore = {
+      isEncryptionAvailable: () => true,
+      encryptString: (s: string) => Buffer.from(s, 'utf8'),
+      decryptString: (b: Buffer) => b.toString('utf8'),
+    };
+    const svc1 = new GoogleOAuthService({
+      safeStorage: sharedSafeStore,
+      userDataPath: oauthClaimDir,
+      fetchFn: async () => new Response(JSON.stringify({
+        access_token: 'acc_tok_claims_secret',
+        refresh_token: 'ref_tok_claims_secret',
+        id_token: mockIdToken,
+        expires_in: 3600,
+        token_type: 'Bearer',
+        scope: 'openid email profile',
+      }), { status: 200 }),
+    });
+    svc1.onStatusChanged(() => { emittedStatusCount++; });
+    await svc1.exchangeCodeForTokens({
+      code: 'code_claims_1',
+      codeVerifier: 'v'.repeat(43),
+      redirectUri: 'http://127.0.0.1:49999/oauth2callback',
+      clientId: 'client-id',
+      tokenEndpoint: 'http://127.0.0.1:1/unused',
+    });
+    const status1 = svc1.getAuthStatus();
+    assert(status1.authenticated === true && status1.account?.email === 'alice@example.com' && status1.account?.name === 'Alice Developer',
+      '[Issue 5] Extract sanitized email and name claims for Account UI');
+    assert((status1 as any).accessToken === undefined && (status1 as any).idToken === undefined,
+      '[Issue 5 Security] Never expose raw tokens or idToken on OAuthStatusSummary');
+    assert(emittedStatusCount > 0, '[Issue 5] Notify status listeners when authentication state updates');
+
+    // Simulate app restart with fresh GoogleOAuthService instance pointing to same persisted encrypted store
+    const svcRestarted = new GoogleOAuthService({
+      safeStorage: sharedSafeStore,
+      userDataPath: oauthClaimDir,
+    });
+    const restoredStatus = svcRestarted.getAuthStatus();
+    assert(restoredStatus.authenticated === true && restoredStatus.account?.email === 'alice@example.com',
+      '[Issue 5 Persistence] Restored encrypted session retains authenticated account identity across restarts');
+  } finally {
+    fs.rmSync(oauthClaimDir, { recursive: true, force: true });
+  }
+
+  // ─── 15. Decoupled Toolbar Visual Height vs Content Top Offset Layout ──
+  console.log('\n--- 15. Decoupled Visual Toolbar Height vs Webpage Content Offset ---');
+  const overlayLayout = validateLayoutRequest({ toolbarVisualHeight: 500, contentTopOffset: 110, coversContentViewport: false }, 900);
+  assert(overlayLayout.toolbarVisualHeight === 500 && overlayLayout.contentTopOffset === 110 && overlayLayout.coversContentViewport === false,
+    '[Issue 6] Opening VPN overlay expands toolbarVisualHeight to 500 without shifting contentTopOffset (110)');
+
+  const bannerAndMenuLayout = validateLayoutRequest({ toolbarVisualHeight: 450, contentTopOffset: 154, coversContentViewport: false }, 900);
+  assert(bannerAndMenuLayout.toolbarVisualHeight === 450 && bannerAndMenuLayout.contentTopOffset === 154,
+    '[Issue 6] Combined GoogleAuthNotice banner (154) and dropdown overlay (450) remain unclipped and correctly offset');
+
+  const fullPageOverlay = validateLayoutRequest({ toolbarVisualHeight: 110, contentTopOffset: 110, coversContentViewport: true }, 960);
+  assert(fullPageOverlay.toolbarVisualHeight === 960 && fullPageOverlay.coversContentViewport === true,
+    '[Issue 6] Full viewport overlays (Settings / Muthu Search) expand to full height while preserving contentTopOffset');
+
+  assert(!/mainWindow\.on\('resize'[\s\S]{0,120}height:\s*110/.test(mainTsSrc),
+    '[Issue 6] main.ts resize handler never resets expanded toolbar height back to hardcoded 110');
 
   console.log(`\n📊 Comprehensive Verification Summary: ${passed} Passed, ${failed} Failed.`);
   if (failed > 0) {

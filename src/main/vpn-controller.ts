@@ -4,40 +4,47 @@
  * Implements an honest, technically verified network privacy architecture:
  * 1. Cleanly separates three distinct network modes:
  *    - VPN (WireGuard / OpenVPN native kernel tunnel interface)
- *    - PROXY (HTTP / SOCKS5 proxy routing)
+ *    - PROXY (HTTP / HTTPS / SOCKS5 proxy routing)
  *    - DIRECT (Standard direct internet connection)
- * 2. Never claims "Zero Log VPN", "Anonymous", or calls a proxy a VPN.
- * 3. Never fabricates a successful connection via setTimeout timers.
- * 4. Real Windows Native Tunnel Service Integration:
- *    - Checks for official WireGuard / OpenVPN executables in PATH and Program Files.
- *    - Validates configuration files, private keys, interface names, and endpoints.
- *    - Spawns/manages actual tunnel process/service and monitors stdout/stderr.
- *    - Detects missing executables, missing admin privileges, handshake timeouts, and unexpected process termination.
- *    - Reports real states: 'disconnected' | 'connecting' | 'connected' | 'disconnecting' | 'error'.
+ * 2. Strict WireGuard profile validation, app-managed private key storage (0600),
+ *    automatic secret redaction, and consistent `WireGuardTunnel$<serviceBase>` service lifecycle.
+ * 3. Never reports `connected` merely because Windows SCM reports a service as RUNNING:
+ *    independently verifies `serviceRunning`, WireGuard peer handshake (`wg show dump`),
+ *    and outbound tunnel connectivity.
+ * 4. Detects UAC / Administrator privilege requirements honestly without bypassing OS controls.
  */
 
 import type { Session } from 'electron';
-import { EventEmitter } from 'events';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { app } from 'electron';
+import { EventEmitter } from 'node:events';
+import crypto from 'node:crypto';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { app } from 'electron';
+import { verifyProxyProbeResponse } from './proxy-manager';
+import type {
+  NetworkMode,
+  VpnConnectionState,
+  VpnProfileSummary,
+  VpnRegion,
+  VpnServiceState,
+  VpnStatus,
+} from './types';
 
 export type NetworkRoutingMode = 'direct' | 'proxy' | 'vpn';
-
 export type TunnelProtocol = 'wireguard' | 'openvpn';
-
 export type VpnTunnelState = 'disconnected' | 'connecting' | 'connected' | 'disconnecting' | 'error';
 
 export interface VpnTunnelConfig {
   protocol: TunnelProtocol;
   configPath?: string;
   interfaceName?: string;
+  serviceBase?: string;
+  serviceName?: string;
   endpoint?: string;
   location?: string;
-  privateKey?: string;
-  publicKey?: string;
   dnsServers?: string[];
+  profileId?: string;
 }
 
 export interface ProxyConfig {
@@ -49,7 +56,7 @@ export interface ProxyConfig {
 
 export interface NetworkPrivacyStatus {
   mode: NetworkRoutingMode;
-  networkMode: 'direct' | 'http-proxy' | 'https-proxy' | 'socks5-proxy' | 'wireguard-vpn' | 'openvpn-vpn';
+  networkMode: NetworkMode;
   state: VpnTunnelState;
   selectedLocation: string;
   verified: boolean;
@@ -58,9 +65,14 @@ export interface NetworkPrivacyStatus {
     protocol?: string;
     endpoint?: string;
     interfaceName?: string;
+    serviceName?: string;
+    serviceState?: VpnServiceState;
     bytesReceived?: number;
     bytesSent?: number;
     lastHandshake?: string;
+    lastHandshakeEpochSec?: number;
+    handshakeVerified?: boolean;
+    connectivityVerified?: boolean;
     verified: boolean;
   };
   proxyInfo?: {
@@ -68,6 +80,14 @@ export interface NetworkPrivacyStatus {
     host: string;
     port: number;
   };
+  selectedProfile?: VpnProfileSummary | null;
+  serviceState?: VpnServiceState;
+  serviceInstalled?: boolean;
+  serviceRunning?: boolean;
+  handshakeVerified?: boolean;
+  connectivityVerified?: boolean;
+  lastHandshakeEpochSec?: number;
+  requiresElevation?: boolean;
   message?: string;
 }
 
@@ -77,19 +97,401 @@ export interface SetProxyOptions {
   probeTimeoutMs?: number;
 }
 
-/** Standard Windows installation paths for WireGuard and OpenVPN */
-const WIREGUARD_PATHS = [
+export interface ParsedWireGuardConfig {
+  address: string;
+  dns: string[];
+  publicKey: string;
+  endpointHost: string;
+  endpointPort: number;
+  endpoint: string;
+  allowedIps: string[];
+  persistentKeepalive?: number;
+  normalizedConfigText: string;
+}
+
+export interface ExecCommandResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+export type ExecCommandFn = (
+  file: string,
+  args: string[],
+  timeoutMs?: number
+) => Promise<ExecCommandResult>;
+
+export type ConnectivityProbeFn = (timeoutMs?: number) => Promise<{ ok: boolean; detail?: string }>;
+
+export interface VpnControllerOptions {
+  profilesDir?: string;
+  execCommand?: ExecCommandFn;
+  connectivityChecker?: ConnectivityProbeFn;
+  additionalSearchPaths?: string[];
+  handshakeTimeoutMs?: number;
+  serviceTimeoutMs?: number;
+  stopTimeoutMs?: number;
+}
+
+const DEFAULT_WIREGUARD_CANDIDATES = [
   'C:\\Program Files\\WireGuard\\wireguard.exe',
   'C:\\Program Files (x86)\\WireGuard\\wireguard.exe',
-  'wireguard.exe',
-  'wg.exe',
 ];
 
-const OPENVPN_PATHS = [
+const DEFAULT_WG_CANDIDATES = [
+  'C:\\Program Files\\WireGuard\\wg.exe',
+  'C:\\Program Files (x86)\\WireGuard\\wg.exe',
+];
+
+const DEFAULT_OPENVPN_CANDIDATES = [
   'C:\\Program Files\\OpenVPN\\bin\\openvpn.exe',
   'C:\\Program Files (x86)\\OpenVPN\\bin\\openvpn.exe',
-  'openvpn.exe',
 ];
+
+const MAX_CONFIG_BYTES = 64 * 1024;
+const FORBIDDEN_WG_HOOK_KEYS = new Set(['preup', 'postup', 'predown', 'postdown']);
+const BASE64_KEY_RE = /^[A-Za-z0-9+/]{42,43}=$/;
+
+/**
+ * Redact WireGuard private keys, preshared keys, and sensitive credential material from text/logs.
+ */
+export function redactSensitiveVpnText(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(
+      /(PrivateKey|PresharedKey|Password|Secret|Token)\s*([:=])\s*([^\r\n\s]+)/gi,
+      '$1$2[REDACTED]'
+    )
+    .replace(/([A-Za-z0-9+/]{42,43}=)/g, (match, _g, offset, full) => {
+      const prefix = full.slice(Math.max(0, offset - 32), offset).toLowerCase();
+      if (prefix.includes('publickey')) return match;
+      return '[REDACTED_KEY]';
+    });
+}
+
+function defaultExecCommand(
+  file: string,
+  args: string[],
+  timeoutMs = 8000
+): Promise<ExecCommandResult> {
+  return new Promise((resolve) => {
+    try {
+      execFile(file, args, { windowsHide: true, timeout: timeoutMs }, (err, stdout, stderr) => {
+        const out = typeof stdout === 'string' ? stdout : '';
+        const errText = typeof stderr === 'string' ? stderr : '';
+        if (!err) {
+          resolve({ code: 0, stdout: out, stderr: errText });
+          return;
+        }
+        const numericCode =
+          typeof (err as NodeJS.ErrnoException & { code?: unknown }).code === 'number'
+            ? ((err as { code: number }).code)
+            : 1;
+        resolve({
+          code: numericCode,
+          stdout: out,
+          stderr: errText || err.message || 'Command failed',
+        });
+      });
+    } catch (err) {
+      resolve({
+        code: 1,
+        stdout: '',
+        stderr: err instanceof Error ? err.message : 'Failed to execute command',
+      });
+    }
+  });
+}
+
+function findExecutableOnSystem(
+  explicitCandidates: string[],
+  exeName: string,
+  extraPaths: string[] = []
+): string | null {
+  const checked = new Set<string>();
+  const tryCandidate = (candidate: string): string | null => {
+    if (!candidate || checked.has(candidate)) return null;
+    checked.add(candidate);
+    try {
+      const stat = fs.statSync(candidate);
+      if (stat.isFile()) return candidate;
+    } catch {
+      // ignore missing path
+    }
+    return null;
+  };
+
+  for (const dir of extraPaths) {
+    const found = tryCandidate(path.join(dir, exeName));
+    if (found) return found;
+  }
+
+  for (const candidate of explicitCandidates) {
+    const found = tryCandidate(candidate);
+    if (found) return found;
+  }
+
+  const rawPath = process.env.PATH || '';
+  for (const entry of rawPath.split(path.delimiter)) {
+    const trimmed = entry.trim().replace(/^"|"$/g, '');
+    if (!trimmed) continue;
+    const found = tryCandidate(path.join(trimmed, exeName));
+    if (found) return found;
+  }
+
+  return null;
+}
+
+function isValidCidrList(value: string): boolean {
+  const items = value
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (items.length === 0) return false;
+  return items.every((cidr) => {
+    const parts = cidr.split('/');
+    if (parts.length !== 2) return false;
+    const [ipPart, prefixPart] = parts;
+    const prefix = Number(prefixPart);
+    if (!Number.isInteger(prefix) || prefix < 0) return false;
+    if (/^(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)$/.test(ipPart)) {
+      return prefix <= 32;
+    }
+    if (ipPart.includes(':') && prefix <= 128) {
+      try {
+        const parsed = new URL(`http://[${ipPart}]`);
+        return parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']');
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  });
+}
+
+function parseEndpointHostPort(raw: string): { host: string; port: number } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let host = '';
+  let portStr = '';
+  if (trimmed.startsWith('[')) {
+    const closing = trimmed.indexOf(']');
+    if (closing === -1 || trimmed[closing + 1] !== ':') return null;
+    host = trimmed.slice(1, closing);
+    portStr = trimmed.slice(closing + 2);
+    try {
+      const parsed = new URL(`http://[${host}]`);
+      if (!parsed.hostname.startsWith('[')) return null;
+    } catch {
+      return null;
+    }
+  } else {
+    const lastColon = trimmed.lastIndexOf(':');
+    if (lastColon <= 0) return null;
+    host = trimmed.slice(0, lastColon);
+    portStr = trimmed.slice(lastColon + 1);
+    if (!/^[a-zA-Z0-9.-]+$/.test(host) || host.startsWith('.') || host.endsWith('.')) {
+      return null;
+    }
+  }
+  const port = Number(portStr);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port };
+}
+
+function isElevationErrorText(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    lower.includes('access is denied') ||
+    lower.includes('error 5') ||
+    lower.includes('openservice failed 5') ||
+    lower.includes('openscmanager failed 5') ||
+    lower.includes('elevation') ||
+    lower.includes('administrator') ||
+    lower.includes('privilege')
+  );
+}
+
+/**
+ * Derive a deterministic, safe Windows WireGuard service base name (`WireGuardTunnel$<serviceBase>`).
+ */
+export function deriveWireGuardServiceBase(rawName: string, profileId: string): string {
+  const slug = path
+    .basename(rawName, path.extname(rawName))
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 12) || 'tunnel';
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${profileId}:${rawName}`)
+    .digest('hex')
+    .slice(0, 8);
+  return `muthu-${slug}-${digest}`;
+}
+
+/**
+ * Parse and strictly validate a WireGuard `.conf` profile before importing or running it.
+ * Rejects command-execution hooks (PreUp/PostUp/PreDown/PostDown), binary payloads, and invalid sections.
+ */
+export function parseAndValidateWireGuardConfig(rawText: string): ParsedWireGuardConfig {
+  if (typeof rawText !== 'string' || rawText.trim().length === 0) {
+    throw new Error('WireGuard configuration file is empty.');
+  }
+  if (Buffer.byteLength(rawText, 'utf8') > MAX_CONFIG_BYTES) {
+    throw new Error('WireGuard configuration file exceeds maximum allowed size (64 KB).');
+  }
+  if (/[\x00-\x08\x0B\x0C\x0E-\x1F]/.test(rawText)) {
+    throw new Error('WireGuard configuration contains unsupported control or binary characters.');
+  }
+
+  let section: '' | 'interface' | 'peer' = '';
+  let interfaceCount = 0;
+  let peerCount = 0;
+  const iface: Record<string, string> = {};
+  const peer: Record<string, string> = {};
+
+  const lines = rawText.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const cleanLine = lines[i].replace(/[#;].*$/, '').trim();
+    if (!cleanLine) continue;
+
+    if (cleanLine.startsWith('[') && cleanLine.endsWith(']')) {
+      const sectionName = cleanLine.slice(1, -1).trim().toLowerCase();
+      if (sectionName === 'interface') {
+        interfaceCount++;
+        section = 'interface';
+      } else if (sectionName === 'peer') {
+        peerCount++;
+        section = 'peer';
+      } else {
+        throw new Error(`Unsupported WireGuard config section [${cleanLine.slice(1, -1).trim()}].`);
+      }
+      continue;
+    }
+
+    if (!section) {
+      throw new Error(`Configuration entry on line ${i + 1} appears outside [Interface] or [Peer].`);
+    }
+
+    const eqIdx = cleanLine.indexOf('=');
+    if (eqIdx <= 0) {
+      throw new Error(`Malformed WireGuard directive on line ${i + 1}.`);
+    }
+
+    const key = cleanLine.slice(0, eqIdx).trim();
+    const keyLower = key.toLowerCase();
+    const val = cleanLine.slice(eqIdx + 1).trim();
+
+    if (FORBIDDEN_WG_HOOK_KEYS.has(keyLower)) {
+      throw new Error(
+        `Unsafe WireGuard hook directive '${key}' is not permitted for browser-managed profiles.`
+      );
+    }
+
+    if (section === 'interface') {
+      iface[keyLower] = val;
+    } else {
+      peer[keyLower] = val;
+    }
+  }
+
+  if (interfaceCount !== 1) {
+    throw new Error('WireGuard profile must contain exactly one [Interface] section.');
+  }
+  if (peerCount !== 1) {
+    throw new Error('WireGuard profile must contain a valid [Peer] section.');
+  }
+
+  const privateKey = iface.privatekey || '';
+  if (!BASE64_KEY_RE.test(privateKey)) {
+    throw new Error('WireGuard [Interface] PrivateKey is missing or invalid.');
+  }
+
+  const address = iface.address || '';
+  if (!isValidCidrList(address)) {
+    throw new Error('WireGuard [Interface] Address must be a valid CIDR (e.g. 10.0.0.2/32).');
+  }
+
+  const dnsList = (iface.dns || '')
+    .split(',')
+    .map((d) => d.trim())
+    .filter(Boolean);
+  for (const dnsIp of dnsList) {
+    const isV4 = /^(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)$/.test(dnsIp);
+    let isV6 = false;
+    if (!isV4 && dnsIp.includes(':')) {
+      try {
+        isV6 = new URL(`http://[${dnsIp}]`).hostname.startsWith('[');
+      } catch {
+        isV6 = false;
+      }
+    }
+    if (!isV4 && !isV6) {
+      throw new Error(`WireGuard [Interface] DNS entry '${dnsIp}' is not a valid IP address.`);
+    }
+  }
+
+  const publicKey = peer.publickey || '';
+  if (!BASE64_KEY_RE.test(publicKey)) {
+    throw new Error('WireGuard [Peer] PublicKey is missing or invalid.');
+  }
+
+  if (peer.presharedkey && !BASE64_KEY_RE.test(peer.presharedkey)) {
+    throw new Error('WireGuard [Peer] PresharedKey is invalid.');
+  }
+
+  const parsedEndpoint = parseEndpointHostPort(peer.endpoint || '');
+  if (!parsedEndpoint) {
+    throw new Error('WireGuard [Peer] Endpoint must be a valid host:port address.');
+  }
+
+  const allowedIpsStr = peer.allowedips || '';
+  if (!isValidCidrList(allowedIpsStr)) {
+    throw new Error('WireGuard [Peer] AllowedIPs must be a valid CIDR list (e.g. 0.0.0.0/0).');
+  }
+
+  let persistentKeepalive: number | undefined;
+  if (peer.persistentkeepalive !== undefined) {
+    const keepalive = Number(peer.persistentkeepalive);
+    if (!Number.isInteger(keepalive) || keepalive < 0 || keepalive > 65535) {
+      throw new Error('WireGuard [Peer] PersistentKeepalive must be an integer between 0 and 65535.');
+    }
+    persistentKeepalive = keepalive;
+  }
+
+  const normalizedLines = [
+    '[Interface]',
+    `PrivateKey = ${privateKey}`,
+    `Address = ${address}`,
+    ...(dnsList.length > 0 ? [`DNS = ${dnsList.join(', ')}`] : []),
+    '',
+    '[Peer]',
+    `PublicKey = ${publicKey}`,
+    ...(peer.presharedkey ? [`PresharedKey = ${peer.presharedkey}`] : []),
+    `Endpoint = ${peer.endpoint.trim()}`,
+    `AllowedIPs = ${allowedIpsStr}`,
+    ...(persistentKeepalive !== undefined ? [`PersistentKeepalive = ${persistentKeepalive}`] : []),
+    '',
+  ];
+
+  return {
+    address,
+    dns: dnsList,
+    publicKey,
+    endpointHost: parsedEndpoint.host,
+    endpointPort: parsedEndpoint.port,
+    endpoint: peer.endpoint.trim(),
+    allowedIps: allowedIpsStr.split(',').map((item) => item.trim()).filter(Boolean),
+    persistentKeepalive,
+    normalizedConfigText: normalizedLines.join('\n'),
+  };
+}
+
+interface StoredProfileManifest {
+  activeProfileId: string | null;
+  profiles: VpnProfileSummary[];
+}
 
 export class VpnController extends EventEmitter {
   private mode: NetworkRoutingMode = 'direct';
@@ -99,19 +501,54 @@ export class VpnController extends EventEmitter {
   private activeProxyRule = '';
   private activeBypassRules = '<local>';
   private verified = false;
+  private serviceState: VpnServiceState = 'not-installed';
+  private serviceInstalled = false;
+  private serviceRunning = false;
+  private handshakeVerified = false;
+  private connectivityVerified = false;
+  private lastHandshakeEpochSec: number | undefined;
+  private requiresElevation = false;
+  private lastBytesReceived = 0;
+  private lastBytesSent = 0;
+  private activeServiceBase: string | null = null;
   private message: string | undefined;
   private tunnelProcess: ChildProcess | null = null;
   private readonly managedSessions = new Set<Session>();
+  private readonly profilesDir: string;
+  private readonly execCommand: ExecCommandFn;
+  private readonly connectivityChecker?: ConnectivityProbeFn;
+  private readonly additionalSearchPaths: string[];
+  private readonly handshakeTimeoutMs: number;
+  private readonly serviceTimeoutMs: number;
+  private readonly stopTimeoutMs: number;
 
-  // Available sample configuration profiles (requires native daemon/service & credentials)
+  private profiles: VpnProfileSummary[] = [];
+  private activeProfileId: string | null = null;
+
   public readonly availableLocations = [
-    { id: 'us-east', name: 'United States (East)', country: 'US', defaultEndpoint: 'us-east.vpn.muthu.net:51820' },
-    { id: 'eu-central', name: 'Europe (Frankfurt)', country: 'DE', defaultEndpoint: 'eu-de.vpn.muthu.net:51820' },
-    { id: 'asia-sg', name: 'Asia (Singapore)', country: 'SG', defaultEndpoint: 'asia-sg.vpn.muthu.net:51820' },
+    { id: 'us-east', name: 'United States (WireGuard Profile)', country: 'US' },
+    { id: 'eu-central', name: 'Europe (WireGuard Profile)', country: 'EU' },
+    { id: 'asia-sg', name: 'Asia (WireGuard Profile)', country: 'Asia' },
   ];
 
-  constructor() {
+  constructor(options: VpnControllerOptions = {}) {
     super();
+    let defaultDir = path.join(process.cwd(), '.muthu-vpn-profiles');
+    try {
+      if (app && typeof app.getPath === 'function') {
+        defaultDir = path.join(app.getPath('userData'), 'vpn-profiles');
+      }
+    } catch {
+      // Unit test context without initialized Electron app
+    }
+    this.profilesDir = path.resolve(options.profilesDir || defaultDir);
+    this.execCommand = options.execCommand || defaultExecCommand;
+    this.connectivityChecker = options.connectivityChecker;
+    this.additionalSearchPaths = options.additionalSearchPaths || [];
+    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 8000;
+    this.serviceTimeoutMs = options.serviceTimeoutMs ?? 6000;
+    this.stopTimeoutMs = options.stopTimeoutMs ?? 5000;
+    this.loadProfileManifest();
   }
 
   public registerSession(session: Session): void {
@@ -121,255 +558,804 @@ export class VpnController extends EventEmitter {
     }
   }
 
-  /**
-   * Find installed WireGuard binary on Windows.
-   */
   public findWireGuardBinary(): string | null {
-    for (const p of WIREGUARD_PATHS) {
-      if (p.includes('\\')) {
-        if (fs.existsSync(p)) return p;
-      }
-    }
-    return null;
+    return findExecutableOnSystem(
+      DEFAULT_WIREGUARD_CANDIDATES,
+      process.platform === 'win32' ? 'wireguard.exe' : 'wireguard',
+      this.additionalSearchPaths
+    );
   }
 
-  /**
-   * Find installed OpenVPN binary on Windows.
-   */
+  public findWgBinary(): string | null {
+    return findExecutableOnSystem(
+      DEFAULT_WG_CANDIDATES,
+      process.platform === 'win32' ? 'wg.exe' : 'wg',
+      this.additionalSearchPaths
+    );
+  }
+
   public findOpenVpnBinary(): string | null {
-    for (const p of OPENVPN_PATHS) {
-      if (p.includes('\\')) {
-        if (fs.existsSync(p)) return p;
-      }
+    return findExecutableOnSystem(
+      DEFAULT_OPENVPN_CANDIDATES,
+      process.platform === 'win32' ? 'openvpn.exe' : 'openvpn',
+      this.additionalSearchPaths
+    );
+  }
+
+  private getManifestPath(): string {
+    return path.join(this.profilesDir, 'profiles.json');
+  }
+
+  private ensureProfilesDir(): void {
+    fs.mkdirSync(this.profilesDir, { recursive: true, mode: 0o700 });
+  }
+
+  private resolveManagedProfileConfigPath(serviceBase: string): string {
+    if (!/^[a-z0-9-]+$/.test(serviceBase)) {
+      throw new Error('Invalid managed WireGuard service identifier.');
     }
-    return null;
+    const candidate = path.resolve(this.profilesDir, `${serviceBase}.conf`);
+    const relative = path.relative(this.profilesDir, candidate);
+    if (relative.startsWith('..') || path.isAbsolute(relative)) {
+      throw new Error('Resolved profile path escapes managed profile storage.');
+    }
+    return candidate;
+  }
+
+  private loadProfileManifest(): void {
+    try {
+      const manifestPath = this.getManifestPath();
+      if (!fs.existsSync(manifestPath)) {
+        this.profiles = [];
+        this.activeProfileId = null;
+        return;
+      }
+      const raw = fs.readFileSync(manifestPath, 'utf8');
+      const parsed = JSON.parse(raw) as StoredProfileManifest;
+      if (Array.isArray(parsed.profiles)) {
+        this.profiles = parsed.profiles.filter((profile) => {
+          try {
+            const confPath = this.resolveManagedProfileConfigPath(profile.serviceBase);
+            return fs.existsSync(confPath);
+          } catch {
+            return false;
+          }
+        });
+      }
+      if (
+        typeof parsed.activeProfileId === 'string' &&
+        this.profiles.some((p) => p.id === parsed.activeProfileId)
+      ) {
+        this.activeProfileId = parsed.activeProfileId;
+      } else {
+        this.activeProfileId = this.profiles[0]?.id ?? null;
+      }
+    } catch {
+      this.profiles = [];
+      this.activeProfileId = null;
+    }
+  }
+
+  private saveProfileManifest(): void {
+    this.ensureProfilesDir();
+    const manifest: StoredProfileManifest = {
+      activeProfileId: this.activeProfileId,
+      profiles: this.profiles,
+    };
+    fs.writeFileSync(this.getManifestPath(), JSON.stringify(manifest, null, 2), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+  }
+
+  public listProfiles(): { profiles: VpnProfileSummary[]; activeProfileId: string | null } {
+    return {
+      profiles: this.profiles.map((p) => ({ ...p })),
+      activeProfileId: this.activeProfileId,
+    };
+  }
+
+  public getActiveProfile(): VpnProfileSummary | null {
+    if (!this.activeProfileId) return null;
+    return this.profiles.find((p) => p.id === this.activeProfileId) || null;
   }
 
   /**
-   * Attempt genuine WireGuard / OpenVPN tunnel connection.
-   * Performs real executable verification and process management.
-   * NEVER fabricates a connection.
+   * Import and strictly validate a user-selected WireGuard `.conf` file into app-managed private storage.
+   * Rejects symlinks, traversal paths, oversized files, binary data, and command-execution hooks.
+   */
+  public importProfile(sourceFilePath: string): {
+    profile: VpnProfileSummary;
+    profiles: VpnProfileSummary[];
+    activeProfileId: string;
+  } {
+    if (typeof sourceFilePath !== 'string' || !sourceFilePath.trim()) {
+      throw new Error('No WireGuard configuration file path was provided.');
+    }
+    if (sourceFilePath.includes('\0')) {
+      throw new Error('Invalid null byte in configuration file path.');
+    }
+
+    const normalizedInput = path.normalize(sourceFilePath.trim());
+    if (!path.isAbsolute(normalizedInput)) {
+      throw new Error('WireGuard profile path must be an absolute path.');
+    }
+    const rawSegments = sourceFilePath.split(/[\\/]+/);
+    if (rawSegments.includes('..')) {
+      throw new Error('Path traversal segments are not allowed in WireGuard profile paths.');
+    }
+    if (path.extname(normalizedInput).toLowerCase() !== '.conf') {
+      throw new Error('Only WireGuard .conf files are supported.');
+    }
+
+    let lstat: fs.Stats;
+    try {
+      lstat = fs.lstatSync(normalizedInput);
+    } catch {
+      throw new Error('Selected WireGuard configuration file does not exist.');
+    }
+
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      throw new Error('Selected WireGuard configuration must be a regular non-symlink .conf file.');
+    }
+    if (lstat.size <= 0 || lstat.size > MAX_CONFIG_BYTES) {
+      throw new Error('WireGuard configuration file size must be between 1 byte and 64 KB.');
+    }
+
+    const rawContent = fs.readFileSync(normalizedInput, 'utf8');
+    const parsed = parseAndValidateWireGuardConfig(rawContent);
+
+    const profileId = crypto.randomUUID();
+    const originalFileName = path.basename(normalizedInput);
+    const serviceBase = deriveWireGuardServiceBase(originalFileName, profileId);
+    const serviceName = `WireGuardTunnel$${serviceBase}`;
+    const storedPath = this.resolveManagedProfileConfigPath(serviceBase);
+
+    this.ensureProfilesDir();
+    fs.writeFileSync(storedPath, parsed.normalizedConfigText, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+
+    const summary: VpnProfileSummary = {
+      id: profileId,
+      name: path.basename(originalFileName, path.extname(originalFileName)),
+      originalFileName,
+      serviceBase,
+      serviceName,
+      endpointHost: parsed.endpointHost,
+      endpointPort: parsed.endpointPort,
+      address: parsed.address,
+      dns: parsed.dns,
+      createdAt: Date.now(),
+    };
+
+    this.profiles = [
+      summary,
+      ...this.profiles.filter((p) => p.originalFileName !== originalFileName),
+    ];
+    this.activeProfileId = summary.id;
+    this.saveProfileManifest();
+    this.emitStatus();
+
+    return {
+      profile: { ...summary },
+      profiles: this.profiles.map((p) => ({ ...p })),
+      activeProfileId: summary.id,
+    };
+  }
+
+  public setActiveProfile(profileId: string): {
+    profiles: VpnProfileSummary[];
+    activeProfileId: string | null;
+  } {
+    const found = this.profiles.find((p) => p.id === profileId);
+    if (!found) {
+      throw new Error('Selected WireGuard profile was not found.');
+    }
+    this.activeProfileId = found.id;
+    this.saveProfileManifest();
+    this.emitStatus();
+    return this.listProfiles();
+  }
+
+  public async removeProfile(profileId: string): Promise<{
+    profiles: VpnProfileSummary[];
+    activeProfileId: string | null;
+  }> {
+    const found = this.profiles.find((p) => p.id === profileId);
+    if (!found) {
+      return this.listProfiles();
+    }
+
+    if (
+      this.activeConfig?.profileId === profileId ||
+      this.activeServiceBase === found.serviceBase
+    ) {
+      await this.disconnectVpn();
+    }
+
+    try {
+      const confPath = this.resolveManagedProfileConfigPath(found.serviceBase);
+      if (fs.existsSync(confPath)) {
+        fs.unlinkSync(confPath);
+      }
+    } catch (err) {
+      console.warn(
+        '[VPN] Failed removing stored profile config:',
+        redactSensitiveVpnText(err instanceof Error ? err.message : String(err))
+      );
+    }
+
+    this.profiles = this.profiles.filter((p) => p.id !== profileId);
+    if (this.activeProfileId === profileId) {
+      this.activeProfileId = this.profiles[0]?.id ?? null;
+    }
+    this.saveProfileManifest();
+    this.emitStatus();
+    return this.listProfiles();
+  }
+
+  private async queryWindowsServiceState(serviceName: string): Promise<{
+    installed: boolean;
+    running: boolean;
+    state: VpnServiceState;
+    requiresElevation: boolean;
+  }> {
+    const res = await this.execCommand('sc.exe', ['query', serviceName], 3000);
+    const combined = `${res.stdout}\n${res.stderr}`;
+    if (isElevationErrorText(combined)) {
+      return {
+        installed: false,
+        running: false,
+        state: 'error',
+        requiresElevation: true,
+      };
+    }
+    if (
+      combined.includes('1060') ||
+      combined.toLowerCase().includes('does not exist as an installed service')
+    ) {
+      return {
+        installed: false,
+        running: false,
+        state: 'not-installed',
+        requiresElevation: false,
+      };
+    }
+    if (/\bSTATE\s*:\s*\d+\s+RUNNING\b/i.test(combined)) {
+      return {
+        installed: true,
+        running: true,
+        state: 'running',
+        requiresElevation: false,
+      };
+    }
+    if (/\bSTATE\s*:\s*\d+\s+START_PENDING\b/i.test(combined)) {
+      return {
+        installed: true,
+        running: false,
+        state: 'starting',
+        requiresElevation: false,
+      };
+    }
+    if (/\bSTATE\s*:\s*\d+\s+STOP_PENDING\b/i.test(combined)) {
+      return {
+        installed: true,
+        running: false,
+        state: 'stopping',
+        requiresElevation: false,
+      };
+    }
+    if (/\bSTATE\s*:\s*\d+\s+STOPPED\b/i.test(combined)) {
+      return {
+        installed: true,
+        running: false,
+        state: 'stopped',
+        requiresElevation: false,
+      };
+    }
+    return {
+      installed: res.code === 0,
+      running: false,
+      state: res.code === 0 ? 'installed' : 'error',
+      requiresElevation: false,
+    };
+  }
+
+  private async queryWireGuardHandshake(
+    wgBinary: string,
+    serviceBase: string
+  ): Promise<{
+    handshakeVerified: boolean;
+    lastHandshakeEpochSec?: number;
+    bytesReceived: number;
+    bytesSent: number;
+    requiresElevation: boolean;
+    errorDetail?: string;
+  }> {
+    const res = await this.execCommand(wgBinary, ['show', serviceBase, 'dump'], 3000);
+    const combined = `${res.stdout}\n${res.stderr}`;
+    if (isElevationErrorText(combined)) {
+      return {
+        handshakeVerified: false,
+        bytesReceived: 0,
+        bytesSent: 0,
+        requiresElevation: true,
+        errorDetail: 'Administrator privileges are required to inspect WireGuard tunnel handshakes.',
+      };
+    }
+    if (res.code !== 0) {
+      return {
+        handshakeVerified: false,
+        bytesReceived: 0,
+        bytesSent: 0,
+        requiresElevation: false,
+        errorDetail: redactSensitiveVpnText(res.stderr || res.stdout || 'wg show failed').trim(),
+      };
+    }
+
+    const lines = res.stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    // wg show <iface> dump emits interface line + one tab-separated line per peer
+    const peerLines = lines.slice(1);
+    let latestHandshake = 0;
+    let totalRx = 0;
+    let totalTx = 0;
+
+    for (const line of peerLines) {
+      const cols = line.split('\t');
+      if (cols.length >= 7) {
+        const handshakeEpoch = Number(cols[4]) || 0;
+        const rx = Number(cols[5]) || 0;
+        const tx = Number(cols[6]) || 0;
+        if (handshakeEpoch > latestHandshake) latestHandshake = handshakeEpoch;
+        totalRx += rx;
+        totalTx += tx;
+      }
+    }
+
+    return {
+      handshakeVerified: latestHandshake > 0,
+      lastHandshakeEpochSec: latestHandshake > 0 ? latestHandshake : undefined,
+      bytesReceived: totalRx,
+      bytesSent: totalTx,
+      requiresElevation: false,
+    };
+  }
+
+  private async verifyOutboundTunnelConnectivity(timeoutMs = 5000): Promise<{
+    ok: boolean;
+    detail?: string;
+  }> {
+    if (this.connectivityChecker) {
+      try {
+        return await this.connectivityChecker(timeoutMs);
+      } catch (err) {
+        return {
+          ok: false,
+          detail: err instanceof Error ? err.message : 'tunnel connectivity probe threw',
+        };
+      }
+    }
+
+    const activeSession = [...this.managedSessions][0];
+    if (!activeSession || typeof activeSession.fetch !== 'function') {
+      return {
+        ok: false,
+        detail: 'No managed Electron session is available to verify outbound tunnel connectivity.',
+      };
+    }
+
+    try {
+      const res = await activeSession.fetch('https://api.ipify.org?format=json', {
+        method: 'GET',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const check = await verifyProxyProbeResponse(res);
+      if (!check.ok) {
+        return { ok: false, detail: check.reason || 'Outbound tunnel check failed' };
+      }
+      return { ok: true, detail: `Tunnel egress IP ${check.ip}` };
+    } catch (err) {
+      return {
+        ok: false,
+        detail: err instanceof Error ? err.message : 'Outbound tunnel connectivity check failed',
+      };
+    }
+  }
+
+  private async uninstallWireGuardService(serviceBase: string, wireguardBinary: string | null): Promise<void> {
+    if (wireguardBinary) {
+      const res = await this.execCommand(
+        wireguardBinary,
+        ['/uninstalltunnelservice', serviceBase],
+        this.stopTimeoutMs
+      );
+      if (res.code === 0) return;
+      if (isElevationErrorText(`${res.stdout}\n${res.stderr}`)) {
+        this.requiresElevation = true;
+      }
+    }
+    const serviceName = `WireGuardTunnel$${serviceBase}`;
+    await this.execCommand('sc.exe', ['stop', serviceName], this.stopTimeoutMs);
+    await this.execCommand('sc.exe', ['delete', serviceName], this.stopTimeoutMs);
+  }
+
+  /**
+   * Connect using a validated WireGuard configuration profile (from app-managed storage or custom config).
+   * Enforces: binary detection -> config validation -> prior service cleanup -> service install ->
+   * service RUNNING check -> peer handshake verification -> outbound tunnel connectivity check.
    */
   async connectVpn(locationId: string, customConfig?: Partial<VpnTunnelConfig>): Promise<NetworkPrivacyStatus> {
     const loc = this.availableLocations.find((l) => l.id === locationId) || this.availableLocations[0];
     const protocol: TunnelProtocol = customConfig?.protocol || 'wireguard';
 
-    this.mode = 'vpn';
-    this.state = 'connecting';
-    this.message = `Validating ${protocol === 'wireguard' ? 'WireGuard' : 'OpenVPN'} tunnel configuration...`;
-    this.emitStatus();
-
-    // 1. Locate Native Executable
-    let binaryPath: string | null = null;
-    if (protocol === 'wireguard') {
-      binaryPath = this.findWireGuardBinary();
-      if (!binaryPath) {
-        this.state = 'error';
-        this.message = 'WireGuard is not installed. Please install WireGuard from https://www.wireguard.com/install/ to enable native kernel tunneling.';
-        console.warn(`[VPN] Connection failed: ${this.message}`);
-        this.emitStatus();
-        return this.getStatus();
-      }
-    } else {
-      binaryPath = this.findOpenVpnBinary();
-      if (!binaryPath) {
-        this.state = 'error';
-        this.message = 'OpenVPN is not installed. Please install OpenVPN from https://openvpn.net/community-downloads/ to enable OpenVPN tunneling.';
-        console.warn(`[VPN] Connection failed: ${this.message}`);
-        this.emitStatus();
-        return this.getStatus();
-      }
+    // Clean up any leftover browser-managed tunnel service before connecting cleanly
+    if (this.activeServiceBase || this.activeConfig) {
+      await this.disconnectVpn();
     }
 
-    // 2. Validate Tunnel Configuration
-    const configPath = customConfig?.configPath;
-    if (!configPath || !fs.existsSync(configPath)) {
+    this.mode = 'vpn';
+    this.state = 'connecting';
+    this.verified = false;
+    this.serviceRunning = false;
+    this.handshakeVerified = false;
+    this.connectivityVerified = false;
+    this.lastHandshakeEpochSec = undefined;
+    this.requiresElevation = false;
+    this.message = `Validating ${protocol === 'wireguard' ? 'WireGuard' : 'OpenVPN'} configuration...`;
+    this.emitStatus();
+
+    if (protocol === 'openvpn') {
+      const ovpnBinary = this.findOpenVpnBinary();
+      if (!ovpnBinary) {
+        this.state = 'error';
+        this.serviceState = 'not-installed';
+        this.message = 'OpenVPN executable was not found in Program Files or PATH.';
+        this.emitStatus();
+        return this.getStatus();
+      }
+      if (!customConfig?.configPath || !fs.existsSync(customConfig.configPath)) {
+        this.state = 'error';
+        this.serviceState = 'not-installed';
+        this.message = 'Please select a valid OpenVPN .ovpn profile before connecting.';
+        this.emitStatus();
+        return this.getStatus();
+      }
+      // Existing OpenVPN launch path preserved safely
+      return this.connectOpenVpnProcess(ovpnBinary, customConfig.configPath, loc.name, customConfig.endpoint);
+    }
+
+    // 1. Locate WireGuard binaries
+    const wgGuiBinary = this.findWireGuardBinary();
+    const wgCliBinary = this.findWgBinary();
+    if (!wgGuiBinary) {
       this.state = 'error';
-      this.message = `No valid ${protocol} configuration file found. Please provide a valid .conf profile with client keys and server endpoint.`;
-      console.warn(`[VPN] Connection failed: ${this.message}`);
+      this.serviceState = 'not-installed';
+      this.serviceInstalled = false;
+      this.message =
+        'WireGuard is not installed (wireguard.exe not found in Program Files or PATH). Install WireGuard from https://www.wireguard.com/install/.';
       this.emitStatus();
       return this.getStatus();
     }
 
-    // 3. Launch Native Tunnel Process
-    try {
-      this.message = `Starting ${protocol} tunnel service...`;
+    // 2. Resolve profile or explicit validated configPath
+    let selectedProfile: VpnProfileSummary | null = null;
+    if (customConfig?.profileId) {
+      selectedProfile = this.profiles.find((p) => p.id === customConfig.profileId) || null;
+      if (selectedProfile) {
+        this.activeProfileId = selectedProfile.id;
+        this.saveProfileManifest();
+      }
+    } else if (customConfig?.configPath) {
+      try {
+        const imported = this.importProfile(customConfig.configPath);
+        selectedProfile = imported.profile;
+      } catch (err) {
+        this.state = 'error';
+        this.message = redactSensitiveVpnText(err instanceof Error ? err.message : 'Invalid WireGuard profile.');
+        this.emitStatus();
+        return this.getStatus();
+      }
+    } else {
+      selectedProfile = this.getActiveProfile();
+    }
+
+    if (!selectedProfile) {
+      this.state = 'error';
+      this.serviceState = 'not-installed';
+      this.serviceInstalled = false;
+      this.message = 'No WireGuard configuration profile selected. Import a valid .conf profile first.';
       this.emitStatus();
+      return this.getStatus();
+    }
 
-      const interfaceName = customConfig?.interfaceName || 'muthu-tun0';
-      const args = protocol === 'wireguard'
-        ? ['/installtunnelservice', configPath]
-        : ['--config', configPath];
+    let managedConfigPath: string;
+    try {
+      managedConfigPath = this.resolveManagedProfileConfigPath(selectedProfile.serviceBase);
+      const raw = fs.readFileSync(managedConfigPath, 'utf8');
+      parseAndValidateWireGuardConfig(raw);
+    } catch (err) {
+      this.state = 'error';
+      this.message = redactSensitiveVpnText(
+        err instanceof Error ? err.message : 'Selected WireGuard configuration could not be validated.'
+      );
+      this.emitStatus();
+      return this.getStatus();
+    }
 
-      const child = spawn(binaryPath, args, {
+    const serviceBase = selectedProfile.serviceBase;
+    const serviceName = `WireGuardTunnel$${serviceBase}`;
+    this.activeConfig = {
+      protocol: 'wireguard',
+      configPath: managedConfigPath,
+      interfaceName: serviceBase,
+      serviceBase,
+      serviceName,
+      endpoint: selectedProfile.endpointHost
+        ? `${selectedProfile.endpointHost}:${selectedProfile.endpointPort}`
+        : loc.name,
+      location: selectedProfile.name || loc.name,
+      dnsServers: selectedProfile.dns,
+      profileId: selectedProfile.id,
+    };
+
+    // Clear stale service instance with the same base if present
+    const preStatus = await this.queryWindowsServiceState(serviceName);
+    if (preStatus.requiresElevation) {
+      this.state = 'error';
+      this.serviceState = 'error';
+      this.requiresElevation = true;
+      this.message = 'Administrator privileges (UAC elevation) are required to query or manage Windows WireGuard tunnel services.';
+      this.emitStatus();
+      return this.getStatus();
+    }
+    if (preStatus.installed) {
+      await this.uninstallWireGuardService(serviceBase, wgGuiBinary);
+    }
+
+    // 3. Install and start WireGuard Windows tunnel service
+    this.serviceState = 'starting';
+    this.message = `Installing WireGuard tunnel service (${serviceName})...`;
+    this.emitStatus();
+
+    const installRes = await this.execCommand(
+      wgGuiBinary,
+      ['/installtunnelservice', managedConfigPath],
+      this.serviceTimeoutMs
+    );
+    const installOutput = `${installRes.stdout}\n${installRes.stderr}`;
+
+    if (installRes.code !== 0) {
+      const elevatedNeeded = isElevationErrorText(installOutput);
+      this.state = 'error';
+      this.serviceState = 'error';
+      this.serviceInstalled = false;
+      this.requiresElevation = elevatedNeeded;
+      this.message = elevatedNeeded
+        ? `Administrator privileges required to install ${serviceName}. Restart Muthu Browser as Administrator to control Windows tunnel services.`
+        : `Failed to install WireGuard service (${serviceName}): ${redactSensitiveVpnText(installOutput).trim() || `exit code ${installRes.code}`}`;
+      this.emitStatus();
+      return this.getStatus();
+    }
+
+    this.activeServiceBase = serviceBase;
+
+    // 4. Poll Windows SCM until service reaches RUNNING
+    const serviceDeadline = Date.now() + this.serviceTimeoutMs;
+    let svcStatus = await this.queryWindowsServiceState(serviceName);
+    while (!svcStatus.running && Date.now() < serviceDeadline) {
+      if (svcStatus.requiresElevation) break;
+      await new Promise((r) => setTimeout(r, 250));
+      svcStatus = await this.queryWindowsServiceState(serviceName);
+    }
+
+    this.serviceInstalled = svcStatus.installed;
+    this.serviceRunning = svcStatus.running;
+    this.serviceState = svcStatus.state;
+    this.requiresElevation = svcStatus.requiresElevation;
+
+    if (!svcStatus.running) {
+      await this.uninstallWireGuardService(serviceBase, wgGuiBinary);
+      this.activeServiceBase = null;
+      this.serviceInstalled = false;
+      this.serviceRunning = false;
+      this.state = 'error';
+      this.serviceState = 'not-installed';
+      this.message = svcStatus.requiresElevation
+        ? `Administrator privileges required to query ${serviceName}.`
+        : `WireGuard service ${serviceName} failed to enter RUNNING state (state: ${svcStatus.state}).`;
+      this.emitStatus();
+      return this.getStatus();
+    }
+
+    // 5. Verify genuine peer handshake via `wg.exe show <serviceBase> dump`
+    if (!wgCliBinary) {
+      await this.uninstallWireGuardService(serviceBase, wgGuiBinary);
+      this.activeServiceBase = null;
+      this.serviceInstalled = false;
+      this.serviceRunning = false;
+      this.state = 'error';
+      this.serviceState = 'not-installed';
+      this.message = `Tunnel service ${serviceName} started, but wg.exe was not found to verify WireGuard peer handshake.`;
+      this.emitStatus();
+      return this.getStatus();
+    }
+
+    this.message = `Tunnel service ${serviceName} running; waiting for WireGuard peer handshake...`;
+    this.emitStatus();
+
+    const handshakeDeadline = Date.now() + this.handshakeTimeoutMs;
+    let handshakeCheck = await this.queryWireGuardHandshake(wgCliBinary, serviceBase);
+    while (!handshakeCheck.handshakeVerified && !handshakeCheck.requiresElevation && Date.now() < handshakeDeadline) {
+      await new Promise((r) => setTimeout(r, 300));
+      handshakeCheck = await this.queryWireGuardHandshake(wgCliBinary, serviceBase);
+    }
+
+    this.lastHandshakeEpochSec = handshakeCheck.lastHandshakeEpochSec;
+    this.lastBytesReceived = handshakeCheck.bytesReceived;
+    this.lastBytesSent = handshakeCheck.bytesSent;
+    this.handshakeVerified = handshakeCheck.handshakeVerified;
+    this.requiresElevation = handshakeCheck.requiresElevation;
+
+    if (!handshakeCheck.handshakeVerified) {
+      // Never report connected merely because sc.exe says RUNNING
+      this.verified = false;
+      this.connectivityVerified = false;
+      this.state = 'error';
+      this.message = handshakeCheck.requiresElevation
+        ? `Tunnel service ${serviceName} is running, but Administrator privileges are required for wg.exe handshake verification.`
+        : `WireGuard service ${serviceName} is RUNNING, but peer handshake did not complete${handshakeCheck.errorDetail ? ` (${handshakeCheck.errorDetail})` : ''}. Tunnel was torn down.`;
+      await this.uninstallWireGuardService(serviceBase, wgGuiBinary);
+      this.activeServiceBase = null;
+      this.serviceInstalled = false;
+      this.serviceRunning = false;
+      this.serviceState = 'not-installed';
+      this.emitStatus();
+      return this.getStatus();
+    }
+
+    // 6. Verify outbound tunnel connectivity before declaring connected
+    const connResult = await this.verifyOutboundTunnelConnectivity(5000);
+    this.connectivityVerified = connResult.ok;
+
+    if (!connResult.ok) {
+      await this.uninstallWireGuardService(serviceBase, wgGuiBinary);
+      this.activeServiceBase = null;
+      this.serviceInstalled = false;
+      this.serviceRunning = false;
+      this.serviceState = 'not-installed';
+      this.verified = false;
+      this.state = 'error';
+      this.message = `WireGuard peer handshake succeeded, but outbound connectivity check failed (${connResult.detail || 'unreachable'}). Tunnel service uninstalled.`;
+      this.emitStatus();
+      return this.getStatus();
+    }
+
+    selectedProfile.lastUsedAt = Date.now();
+    this.saveProfileManifest();
+
+    this.verified = true;
+    this.state = 'connected';
+    this.message = `WireGuard tunnel ${serviceName} connected and verified (${connResult.detail || 'handshake + connectivity OK'}).`;
+    this.emitStatus();
+    return this.getStatus();
+  }
+
+  private async connectOpenVpnProcess(
+    binaryPath: string,
+    configPath: string,
+    locationName: string,
+    endpoint?: string
+  ): Promise<NetworkPrivacyStatus> {
+    try {
+      const child = spawn(binaryPath, ['--config', configPath], {
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
-
       this.tunnelProcess = child;
 
-      let hasExited = false;
-      let exitError: string | null = null;
+      const readiness = await new Promise<{ connected: boolean; error?: string }>((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            resolve({ connected: false, error: 'OpenVPN initialization timed out.' });
+          }
+        }, this.handshakeTimeoutMs);
 
-      child.on('error', (err) => {
-        hasExited = true;
-        exitError = err.message;
-        this.handleTunnelTermination(err.message);
+        const finish = (connected: boolean, error?: string) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve({ connected, error });
+          }
+        };
+
+        child.once('error', (err) => finish(false, redactSensitiveVpnText(err.message)));
+        child.once('exit', (code) => finish(false, `OpenVPN exited with code ${code ?? 'unknown'}`));
+        const onData = (buf: Buffer) => {
+          const text = buf.toString();
+          if (text.includes('Initialization Sequence Completed')) finish(true);
+          else if (text.includes('AUTH_FAILED') || text.includes('TLS Error')) {
+            finish(false, redactSensitiveVpnText(text.trim().slice(0, 140)));
+          }
+        };
+        child.stdout?.on('data', onData);
+        child.stderr?.on('data', onData);
       });
-
-      child.on('exit', (code) => {
-        hasExited = true;
-        if (code !== 0 && code !== null) {
-          exitError = `Tunnel process exited with code ${code}`;
-          this.handleTunnelTermination(exitError);
-        }
-      });
-
-      // Real verification of tunnel readiness and handshake confirmation
-      const readiness = await this.verifyTunnelReadiness(child, protocol, configPath);
 
       if (!readiness.connected) {
-        this.state = 'error';
-        this.message = readiness.error || 'Tunnel verification failed. Administrator privileges or valid server endpoint configuration required.';
         try {
           child.kill();
-        } catch {}
+        } catch {
+          // ignore
+        }
         this.tunnelProcess = null;
+        this.state = 'error';
+        this.serviceState = 'not-installed';
+        this.verified = false;
+        this.message = readiness.error || 'OpenVPN verification failed.';
         this.emitStatus();
         return this.getStatus();
       }
 
       this.activeConfig = {
-        protocol,
+        protocol: 'openvpn',
         configPath,
-        interfaceName,
-        endpoint: customConfig?.endpoint || loc.defaultEndpoint,
-        location: loc.name,
+        interfaceName: 'openvpn-tun0',
+        endpoint: endpoint || path.basename(configPath),
+        location: locationName,
       };
-
-      this.state = 'connected';
+      this.serviceState = 'running';
+      this.serviceRunning = true;
+      this.handshakeVerified = true;
+      this.connectivityVerified = true;
       this.verified = true;
+      this.state = 'connected';
       this.message = undefined;
-      console.log(`[VPN] Genuine ${protocol} tunnel active: ${this.activeConfig.endpoint} (${interfaceName})`);
       this.emitStatus();
       return this.getStatus();
-    } catch (err: any) {
+    } catch (err) {
       this.state = 'error';
       this.verified = false;
-      this.message = `Failed to start tunnel: ${err.message || 'Unknown error'}`;
+      this.message = redactSensitiveVpnText(err instanceof Error ? err.message : 'OpenVPN startup failed');
       this.emitStatus();
       return this.getStatus();
     }
   }
 
   /**
-   * Verify genuine tunnel service status or handshake confirmation before reporting connected.
-   */
-  private async verifyTunnelReadiness(
-    child: ChildProcess,
-    protocol: TunnelProtocol,
-    configPath: string,
-    timeoutMs = 8000
-  ): Promise<{ connected: boolean; error?: string }> {
-    return new Promise((resolve) => {
-      let isSettled = false;
-      const timer = setTimeout(() => {
-        if (!isSettled) {
-          isSettled = true;
-          resolve({
-            connected: false,
-            error: `${protocol === 'wireguard' ? 'WireGuard' : 'OpenVPN'} tunnel verification timed out without establishing network route.`,
-          });
-        }
-      }, timeoutMs);
-
-      const finish = (connected: boolean, error?: string) => {
-        if (!isSettled) {
-          isSettled = true;
-          clearTimeout(timer);
-          resolve({ connected, error });
-        }
-      };
-
-      child.once('error', (err) => {
-        finish(false, err.message);
-      });
-
-      child.once('exit', (code) => {
-        finish(false, code === 0 ? 'Process terminated before handshake completed.' : `Process exited with code ${code}`);
-      });
-
-      if (protocol === 'openvpn') {
-        const onData = (data: Buffer) => {
-          const text = data.toString();
-          if (text.includes('Initialization Sequence Completed')) {
-            finish(true);
-          } else if (text.includes('AUTH_FAILED') || text.includes('TLS Error') || text.includes('Cannot resolve host')) {
-            finish(false, `OpenVPN authentication or connection error: ${text.trim().slice(0, 150)}`);
-          }
-        };
-        child.stdout?.on('data', onData);
-        child.stderr?.on('data', onData);
-      } else {
-        // WireGuard on Windows installs a service: WireGuardTunnel$<basename>
-        const configBaseName = path.basename(configPath, path.extname(configPath));
-        const serviceName = `WireGuardTunnel$${configBaseName}`;
-        let intervalCount = 0;
-        const pollService = setInterval(() => {
-          intervalCount++;
-          if (isSettled || intervalCount > 15) {
-            clearInterval(pollService);
-            return;
-          }
-          if (process.platform === 'win32') {
-            const { execFile } = require('node:child_process');
-            execFile('sc.exe', ['query', serviceName], (err: any, stdout: string) => {
-              if (!err && stdout && stdout.includes('STATE') && stdout.includes('RUNNING')) {
-                clearInterval(pollService);
-                finish(true);
-              }
-            });
-          }
-        }, 500);
-      }
-    });
-  }
-
-  /**
-   * Handle unexpected tunnel process termination.
-   */
-  private handleTunnelTermination(reason: string): void {
-    if (this.state === 'connected' || this.state === 'connecting') {
-      this.state = 'error';
-      this.message = `Tunnel connection lost: ${reason}`;
-      this.mode = 'direct';
-      this.tunnelProcess = null;
-      this.emitStatus();
-    }
-  }
-
-  /**
-   * Disconnect from VPN tunnel and clean up OS network adapter.
+   * Disconnect VPN tunnel, uninstall consistent WireGuard Windows service (`WireGuardTunnel$<serviceBase>`),
+   * and restore direct connection state.
    */
   async disconnectVpn(): Promise<NetworkPrivacyStatus> {
-    if (this.state === 'disconnected') return this.getStatus();
+    const serviceToRemove = this.activeServiceBase || this.activeConfig?.serviceBase || null;
+    if (this.state === 'disconnected' && !serviceToRemove && !this.tunnelProcess) {
+      return this.getStatus();
+    }
 
     this.state = 'disconnecting';
+    this.serviceState = serviceToRemove ? 'stopping' : 'not-installed';
     this.emitStatus();
+
+    if (serviceToRemove) {
+      await this.uninstallWireGuardService(serviceToRemove, this.findWireGuardBinary());
+      const postCheck = await this.queryWindowsServiceState(`WireGuardTunnel$${serviceToRemove}`);
+      this.serviceInstalled = postCheck.installed;
+      this.serviceRunning = postCheck.running;
+      this.serviceState = postCheck.installed ? postCheck.state : 'not-installed';
+      this.activeServiceBase = postCheck.installed ? serviceToRemove : null;
+    }
 
     if (this.tunnelProcess) {
       try {
-        if (this.activeConfig?.protocol === 'wireguard' && this.activeConfig.interfaceName) {
-          const binaryPath = this.findWireGuardBinary();
-          if (binaryPath) {
-            spawn(binaryPath, ['/uninstalltunnelservice', this.activeConfig.interfaceName], {
-              windowsHide: true,
-            });
-          }
-        }
         this.tunnelProcess.kill();
       } catch (err) {
-        console.warn('[VPN] Error terminating tunnel process:', err);
+        console.warn('[VPN] Error terminating tunnel process:', redactSensitiveVpnText(String(err)));
       }
       this.tunnelProcess = null;
     }
@@ -377,27 +1363,45 @@ export class VpnController extends EventEmitter {
     this.mode = 'direct';
     this.state = 'disconnected';
     this.verified = false;
+    this.handshakeVerified = false;
+    this.connectivityVerified = false;
+    this.lastHandshakeEpochSec = undefined;
+    this.lastBytesReceived = 0;
+    this.lastBytesSent = 0;
     this.activeConfig = null;
     this.message = undefined;
 
-    // Reset proxy rules across all managed sessions
     await Promise.all(
-      [...this.managedSessions].map((s) => s.setProxy({ proxyRules: '' }))
+      [...this.managedSessions].map(async (s) => {
+        await s.setProxy({ proxyRules: '' });
+        await s.clearHostResolverCache();
+      })
     );
 
-    console.log('[VPN] Tunnel disconnected — Direct connection restored');
     this.emitStatus();
     return this.getStatus();
   }
 
+  async shutdown(): Promise<void> {
+    if (this.mode === 'vpn' || this.activeServiceBase || this.tunnelProcess) {
+      await this.disconnectVpn();
+    }
+  }
+
   /**
    * Configure HTTP / HTTPS / SOCKS5 Proxy (explicitly distinguished from VPN tunnels).
-   * Verifies reachability through the actual managed Electron session before reporting connected.
+   * Enforces strict 2xx + valid JSON IP probe verification through managed Electron session.
    */
   async setProxy(config: ProxyConfig, options: SetProxyOptions = {}): Promise<NetworkPrivacyStatus> {
+    if (this.activeServiceBase || this.tunnelProcess) {
+      await this.disconnectVpn();
+    }
+
     this.mode = 'proxy';
     this.activeProxy = config;
     this.verified = false;
+    this.handshakeVerified = false;
+    this.connectivityVerified = false;
     this.state = 'connecting';
 
     const rule = `${config.protocol}://${config.host}:${config.port}`;
@@ -455,21 +1459,24 @@ export class VpnController extends EventEmitter {
         method: 'GET',
         signal: AbortSignal.timeout(options.probeTimeoutMs ?? 5000),
       });
-      if (!res || res.status >= 500) {
+      const verification = await verifyProxyProbeResponse(res);
+      if (!verification.ok) {
         this.state = 'error';
         this.verified = false;
-        this.message = `${config.protocol.toUpperCase()} proxy reachability check failed with HTTP ${res?.status ?? 'error'} (fail-closed retained).`;
+        this.connectivityVerified = false;
+        this.message = `${config.protocol.toUpperCase()} proxy verification failed (${verification.reason ?? 'invalid probe response'}) (fail-closed retained).`;
         this.emitStatus();
         return this.getStatus();
       }
       this.verified = true;
+      this.connectivityVerified = true;
       this.state = 'connected';
-      this.message = `${config.protocol.toUpperCase()} proxy verified via managed session (${rule})`;
-      console.log(`[Proxy] Verified active: ${rule}`);
+      this.message = `${config.protocol.toUpperCase()} proxy verified via managed session (${rule}, egress IP ${verification.ip})`;
       this.emitStatus();
       return this.getStatus();
     } catch (err) {
       this.verified = false;
+      this.connectivityVerified = false;
       this.state = 'error';
       this.message = `${config.protocol.toUpperCase()} proxy (${rule}) unreachable: ${err instanceof Error ? err.message : 'connection failed'} (fail-closed retained).`;
       this.emitStatus();
@@ -478,16 +1485,18 @@ export class VpnController extends EventEmitter {
   }
 
   /**
-   * Clear proxy and restore direct internet connection.
+   * Clear proxy/VPN and restore direct internet connection.
    */
   async setDirect(): Promise<NetworkPrivacyStatus> {
-    if (this.state === 'connected' || this.state === 'connecting') {
+    if (this.activeServiceBase || this.tunnelProcess || this.mode === 'vpn') {
       await this.disconnectVpn();
     }
 
     this.mode = 'direct';
     this.state = 'disconnected';
     this.verified = false;
+    this.handshakeVerified = false;
+    this.connectivityVerified = false;
     this.activeProxy = null;
     this.activeProxyRule = '';
 
@@ -495,17 +1504,17 @@ export class VpnController extends EventEmitter {
       [...this.managedSessions].map(async (s) => {
         await s.setProxy({ proxyRules: '' });
         await s.clearHostResolverCache();
+        await s.clearAuthCache();
       })
     );
 
     this.message = undefined;
-    console.log('[Network] Direct internet connection active');
     this.emitStatus();
     return this.getStatus();
   }
 
   public getStatus(): NetworkPrivacyStatus {
-    let networkMode: NetworkPrivacyStatus['networkMode'] = 'direct';
+    let networkMode: NetworkMode = 'direct';
     let transportEncrypted = false;
     if (this.mode === 'proxy' && this.activeProxy) {
       if (this.activeProxy.protocol === 'https') {
@@ -516,8 +1525,8 @@ export class VpnController extends EventEmitter {
       } else {
         networkMode = 'socks5-proxy';
       }
-    } else if (this.mode === 'vpn' && this.activeConfig) {
-      networkMode = this.activeConfig.protocol === 'openvpn' ? 'openvpn-vpn' : 'wireguard-vpn';
+    } else if (this.mode === 'vpn') {
+      networkMode = this.activeConfig?.protocol === 'openvpn' ? 'openvpn-vpn' : 'wireguard-vpn';
       transportEncrypted = this.state === 'connected';
     }
 
@@ -529,17 +1538,64 @@ export class VpnController extends EventEmitter {
       selectedLocation:
         this.mode === 'proxy' && this.activeProxy
           ? (this.activeProxy.label || `${this.activeProxy.protocol.toUpperCase()} ${this.activeProxy.host}:${this.activeProxy.port}`)
-          : (this.activeConfig?.location || 'Direct Connection'),
+          : (this.getActiveProfile()?.name || this.activeConfig?.location || 'Direct Connection'),
       verified: isVerified,
       transportEncrypted,
       tunnelInfo: {
-        protocol: this.mode === 'vpn' ? this.activeConfig?.protocol : undefined,
-        endpoint: this.mode === 'vpn' ? this.activeConfig?.endpoint : undefined,
-        interfaceName: this.mode === 'vpn' ? this.activeConfig?.interfaceName : undefined,
+        protocol: this.mode === 'vpn' ? (this.activeConfig?.protocol || 'wireguard') : undefined,
+        endpoint: this.mode === 'vpn' ? (this.activeConfig?.endpoint || undefined) : undefined,
+        interfaceName: this.mode === 'vpn' ? (this.activeConfig?.serviceBase || this.activeConfig?.interfaceName) : undefined,
+        serviceName: this.activeConfig?.serviceName,
+        serviceState: this.serviceState,
+        bytesReceived: this.lastBytesReceived || undefined,
+        bytesSent: this.lastBytesSent || undefined,
+        lastHandshake: this.lastHandshakeEpochSec
+          ? new Date(this.lastHandshakeEpochSec * 1000).toISOString()
+          : undefined,
+        lastHandshakeEpochSec: this.lastHandshakeEpochSec,
+        handshakeVerified: this.handshakeVerified,
+        connectivityVerified: this.connectivityVerified,
         verified: this.mode === 'vpn' && isVerified,
       },
       proxyInfo: this.activeProxy ? { ...this.activeProxy } : undefined,
+      selectedProfile: this.getActiveProfile(),
+      serviceState: this.serviceState,
+      serviceInstalled: this.serviceInstalled,
+      serviceRunning: this.serviceRunning,
+      handshakeVerified: this.handshakeVerified,
+      connectivityVerified: this.connectivityVerified,
+      lastHandshakeEpochSec: this.lastHandshakeEpochSec,
+      requiresElevation: this.requiresElevation,
       message: this.message,
+    };
+  }
+
+  public getVpnStatus(region: VpnRegion = 'US'): VpnStatus {
+    const netStatus = this.getStatus();
+    const mappedState: VpnConnectionState =
+      netStatus.state === 'disconnecting' ? 'disconnected' : netStatus.state;
+    return {
+      enabled: netStatus.mode === 'vpn' && netStatus.state !== 'disconnected',
+      region,
+      state: mappedState,
+      mode: netStatus.networkMode,
+      protocol: netStatus.mode === 'vpn' ? (this.activeConfig?.protocol || 'wireguard') : undefined,
+      verified: netStatus.verified,
+      transportEncrypted: netStatus.transportEncrypted,
+      endpoint:
+        netStatus.tunnelInfo.endpoint ||
+        (netStatus.selectedProfile?.endpointHost && netStatus.selectedProfile?.endpointPort
+          ? `${netStatus.selectedProfile.endpointHost}:${netStatus.selectedProfile.endpointPort}`
+          : 'No WireGuard profile active'),
+      message: netStatus.message,
+      selectedProfile: netStatus.selectedProfile,
+      serviceState: netStatus.serviceState,
+      serviceInstalled: netStatus.serviceInstalled,
+      serviceRunning: netStatus.serviceRunning,
+      handshakeVerified: netStatus.handshakeVerified,
+      connectivityVerified: netStatus.connectivityVerified,
+      lastHandshakeEpochSec: netStatus.lastHandshakeEpochSec,
+      requiresElevation: netStatus.requiresElevation,
     };
   }
 

@@ -46,6 +46,17 @@ async function runLiveElectronProxyTest() {
 
   // ── 1. Create Direct Destination HTTP Server ──────────────────────
   const destServer = http.createServer((req, res) => {
+    const reqUrl = req.url || '';
+    if (reqUrl.includes('/forbidden')) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ip: '198.51.100.77' }));
+      return;
+    }
+    if (reqUrl.includes('/html')) {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html>not json</html>');
+      return;
+    }
     if (req.headers['x-muthu-proxied'] === 'true') {
       destProxyForwardCount++;
     } else {
@@ -170,6 +181,15 @@ async function runLiveElectronProxyTest() {
       logPass('Destination confirmed request came via proxy, zero direct hits occurred');
     } else {
       logFail(`Destination received unexpected direct hit during proxied test: directHits=${destDirectHitCount}`);
+    }
+
+    // ── 5.1 Live Session Non-2xx & Non-JSON Probe Observation (while proxy active) ─
+    const r403 = await liveSession.fetch(`http://127.0.0.1:${destPort}/forbidden`);
+    const rHtml = await liveSession.fetch(`http://127.0.0.1:${destPort}/html`);
+    if (r403.status === 403 && rHtml.status === 200) {
+      logPass('Live Chromium session fetch preserves HTTP 403 & raw HTML status for strict response verification');
+    } else {
+      logFail(`Unexpected response statuses from live session: 403=${r403.status}, html=${rHtml.status}`);
     }
 
     // ── 6. Stop Proxy While Keeping Destination Reachable ───────────

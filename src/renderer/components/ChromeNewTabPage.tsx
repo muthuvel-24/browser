@@ -33,16 +33,20 @@ const ChromeNewTabPage: React.FC<ChromeNewTabPageProps> = ({ onNavigate }) => {
 
     if (q.startsWith('http://') || q.startsWith('https://')) {
       onNavigate(q);
-    } else if (q.includes('.') && !q.includes(' ')) {
+    } else if (/^localhost(:\d+)?(\/\S*)?$/i.test(q)) {
+      onNavigate('http://' + q);
+    } else if (/^[\w-]+(\.[\w-]+)+(:\d+)?(\/\S*)?$/.test(q) && !q.includes(' ')) {
       onNavigate('https://' + q);
     } else {
-      onNavigate('https://www.google.com/search?q=' + encodeURIComponent(q));
+      onNavigate('muthu://search?q=' + encodeURIComponent(q));
     }
   };
 
   const triggerVoice = () => {
     const q = prompt('Voice Search:');
-    if (q) onNavigate(q);
+    if (q && q.trim()) {
+      onNavigate('muthu://search?q=' + encodeURIComponent(q.trim()));
+    }
   };
 
   return (
@@ -69,7 +73,7 @@ const ChromeNewTabPage: React.FC<ChromeNewTabPageProps> = ({ onNavigate }) => {
               className="chrome-ntp-search-input"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search Google or type a URL"
+              placeholder="Search with Muthu Search or type a URL"
               autoFocus
             />
             <button type="button" className="chrome-ntp-mic-btn" title="Search by voice" onClick={triggerVoice}>

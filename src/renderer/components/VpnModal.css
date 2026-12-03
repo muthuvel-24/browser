@@ -2,7 +2,7 @@
 
 .vpn-modal-overlay {
   position: fixed;
-  top: 86px;
+  top: calc(var(--chrome-content-top, 110px) - 24px);
   right: 60px;
   z-index: 1000;
   animation: dropdown-slide 0.2s cubic-bezier(0.4, 0, 0.2, 1);

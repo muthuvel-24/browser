@@ -10,7 +10,11 @@
 import { useState, useEffect, useCallback } from 'react';
 import type {
   TabInfo,
+  TabSearchState,
   VpnStatus,
+  VpnProfileSummary,
+  BrowserLayoutRequest,
+  BrowserLayoutState,
   AdBlockStats,
   MemoryStats,
   DownloadItemInfo,
@@ -19,11 +23,14 @@ import type {
   BrowserSettings,
   ClearDataOptions,
 } from '../../main/types';
+import type { OAuthStatusSummary, AuthFlowResult } from '../../main/google-oauth-service';
+import type { AiSearchResult } from '../../main/search-client';
+import { SEARCH_ENGINE_URLS, type SearchEngine } from '../../main/settings-types';
 import { isApprovedGoogleAuthUrl } from '../../shared/auth-utils';
 
 /** Default settings fallback */
 const DEFAULT_SETTINGS_STATE: BrowserSettings = {
-  searchEngine: 'google',
+  searchEngine: 'muthu',
   homepage: 'speeddial',
   startupBehavior: 'newTab',
   theme: 'dark',
@@ -96,20 +103,39 @@ const DEFAULT_MEMORY_STATS: MemoryStats = {
   pressureLevel: 'normal',
 };
 
-/** Determine clean display URL / normalizer */
-function normalizeClientUrl(input: string): string {
+const DEFAULT_AUTH_STATUS: OAuthStatusSummary = {
+  authenticated: false,
+  expired: false,
+  needsReauth: false,
+  hasRefreshToken: false,
+  storageBackend: 'memory-only',
+  websiteSessionSupported: false,
+  account: null,
+  note: 'Desktop Google OAuth is separate from Google website sign-in sessions in embedded web tabs.',
+};
+
+/** Determine clean display URL / normalizer respecting active SearchEngine setting */
+function normalizeClientUrl(input: string, searchEngine: SearchEngine = 'muthu'): string {
   const trimmed = input.trim();
   if (!trimmed) return 'speeddial';
+  const lower = trimmed.toLowerCase();
   if (trimmed === 'speeddial' || trimmed === 'about:blank') return trimmed;
-  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) return trimmed;
-  if (trimmed.includes('.') && !trimmed.includes(' ')) return 'https://' + trimmed;
-  return 'https://www.google.com/search?q=' + encodeURIComponent(trimmed);
+  if (lower.startsWith('muthu://search')) return trimmed;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^localhost(:\d+)?(\/\S*)?$/i.test(trimmed)) return 'http://' + trimmed;
+  if (/^[\w-]+(\.[\w-]+)+(:\d+)?(\/\S*)?$/.test(trimmed)) return 'https://' + trimmed;
+  const template = SEARCH_ENGINE_URLS[searchEngine] || SEARCH_ENGINE_URLS.muthu;
+  return template + encodeURIComponent(trimmed);
 }
 
 export interface IpcState {
   tabs: TabInfo[];
   activeTabId: string | null;
   vpnStatus: VpnStatus;
+  vpnProfiles: VpnProfileSummary[];
+  activeVpnProfileId: string | null;
+  authStatus: OAuthStatusSummary;
+  tabSearchStates: Record<string, TabSearchState>;
   adBlockStats: AdBlockStats;
   memoryStats: MemoryStats;
   downloads: DownloadItemInfo[];
@@ -127,8 +153,17 @@ export function useIpc(): IpcState & {
   goForward: () => void;
   reload: () => void;
   stopLoading: () => void;
-  vpnEnable: (region: string) => void;
+  setLayout: (layout: Partial<BrowserLayoutRequest>) => Promise<BrowserLayoutState | null>;
+  vpnEnable: (arg?: VpnRegion | { region?: VpnRegion; profileId?: string }) => Promise<VpnStatus | undefined>;
   vpnDisable: () => void;
+  vpnSelectProfile: () => Promise<{
+    canceled: boolean;
+    error?: string;
+    profiles: VpnProfileSummary[];
+    activeProfileId: string | null;
+  }>;
+  vpnSetActiveProfile: (profileId: string) => Promise<void>;
+  vpnRemoveProfile: (profileId: string) => Promise<void>;
   proxyEnable: (config?: { protocol?: 'http' | 'https' | 'socks5'; host?: string; port?: number; region?: VpnRegion }) => Promise<VpnStatus | undefined>;
   proxyDisable: () => Promise<VpnStatus | undefined>;
   restoreTab: (tabId: string) => void;
@@ -149,6 +184,7 @@ export function useIpc(): IpcState & {
   privacyStats: any;
   getSitePrivacyStats: (domain: string) => Promise<any>;
   toggleSiteShield: (domain: string, enabled: boolean) => Promise<void>;
+  executeSearch: (query: string, tabId?: string) => Promise<TabSearchState | AiSearchResult | null>;
   aiSearch: (query: string) => Promise<any>;
   aiSummarizePage: (title: string, url: string, content: string) => Promise<string>;
   aiExplainText: (text: string, context?: string) => Promise<string>;
@@ -156,10 +192,18 @@ export function useIpc(): IpcState & {
   aiExtractPoints: (content: string) => Promise<string>;
   runBenchmark: () => Promise<any>;
   openExternalAuth: (url: string) => Promise<boolean>;
+  authSignIn: (options?: { clientId?: string; scopes?: string[] }) => Promise<AuthFlowResult>;
+  authRefresh: () => Promise<AuthFlowResult>;
+  authSignOut: () => Promise<OAuthStatusSummary>;
+  authRefreshStatus: () => Promise<OAuthStatusSummary>;
 } {
   const [tabs, setTabs] = useState<TabInfo[]>(DEFAULT_INITIAL_TABS);
   const [activeTabId, setActiveTabId] = useState<string | null>('tab-google');
   const [vpnStatus, setVpnStatus] = useState<VpnStatus>(DEFAULT_VPN_STATUS);
+  const [vpnProfiles, setVpnProfiles] = useState<VpnProfileSummary[]>([]);
+  const [activeVpnProfileId, setActiveVpnProfileId] = useState<string | null>(null);
+  const [authStatus, setAuthStatus] = useState<OAuthStatusSummary>(DEFAULT_AUTH_STATUS);
+  const [tabSearchStates, setTabSearchStates] = useState<Record<string, TabSearchState>>({});
   const [adBlockStats, setAdBlockStats] = useState<AdBlockStats>(DEFAULT_ADBLOCK_STATS);
   const [memoryStats, setMemoryStats] = useState<MemoryStats>(DEFAULT_MEMORY_STATS);
   const [downloads, setDownloads] = useState<DownloadItemInfo[]>([]);
@@ -177,8 +221,29 @@ export function useIpc(): IpcState & {
 
     const unsubTabs = api.onTabUpdated((updatedTabs) => {
       setTabs(updatedTabs);
+      setTabSearchStates((prev) => {
+        const next = { ...prev };
+        for (const tab of updatedTabs) {
+          if (tab.searchState) {
+            next[tab.id] = tab.searchState;
+          }
+        }
+        return next;
+      });
       const active = updatedTabs.find((t) => t.status === 'active') ?? updatedTabs[0];
       if (active) setActiveTabId(active.id);
+    });
+
+    const unsubSearchState = api.onSearchStateUpdated?.((state) => {
+      setTabSearchStates((prev) => {
+        const existing = prev[state.tabId];
+        if (existing && state.requestId < existing.requestId) return prev;
+        return { ...prev, [state.tabId]: state };
+      });
+    });
+
+    const unsubAuth = api.onAuthStatusChanged?.((status) => {
+      setAuthStatus(status);
     });
 
     const unsubVpn = api.onVpnStatusChanged((status) => {
@@ -208,6 +273,13 @@ export function useIpc(): IpcState & {
     api.getTabList().then((initialTabs) => {
       if (initialTabs && initialTabs.length > 0) {
         setTabs(initialTabs);
+        const searchMap: Record<string, TabSearchState> = {};
+        for (const tab of initialTabs) {
+          if (tab.searchState) searchMap[tab.id] = tab.searchState;
+        }
+        if (Object.keys(searchMap).length > 0) {
+          setTabSearchStates((prev) => ({ ...prev, ...searchMap }));
+        }
         const active = initialTabs.find((t) => t.status === 'active') ?? initialTabs[0];
         if (active) setActiveTabId(active.id);
       }
@@ -216,6 +288,17 @@ export function useIpc(): IpcState & {
     api.getVpnStatus().then((status) => {
       if (status) setVpnStatus(status);
     }).catch((err) => console.warn('[useIpc] getVpnStatus error:', err));
+
+    api.vpnListProfiles?.().then((res) => {
+      if (res) {
+        setVpnProfiles(res.profiles || []);
+        setActiveVpnProfileId(res.activeProfileId ?? null);
+      }
+    }).catch(() => {});
+
+    api.authGetStatus?.().then((status) => {
+      if (status) setAuthStatus(status);
+    }).catch((err) => console.warn('[useIpc] authGetStatus error:', err));
 
     api.getAdBlockStats().then((stats) => {
       if (stats) setAdBlockStats(stats);
@@ -241,6 +324,8 @@ export function useIpc(): IpcState & {
 
     return () => {
       unsubTabs();
+      unsubSearchState?.();
+      unsubAuth?.();
       unsubVpn();
       unsubAdBlock();
       unsubMemory();
@@ -331,13 +416,105 @@ export function useIpc(): IpcState & {
     }
   }, []);
 
+  const executeSearch = useCallback(async (query: string, explicitTabId?: string): Promise<TabSearchState | AiSearchResult | null> => {
+    const trimmed = query.trim();
+    const api = getApi();
+    const targetId = explicitTabId || activeTabId || tabs.find((t) => t.status === 'active')?.id || tabs[0]?.id || 'tab-google';
+
+    if (api?.executeSearch) {
+      return api.executeSearch({ query: trimmed, tabId: targetId });
+    }
+
+    // Standalone web preview mode: hit backend endpoint honestly without demo fallback
+    const requestId = Date.now();
+    setTabSearchStates((prev) => ({
+      ...prev,
+      [targetId]: {
+        tabId: targetId,
+        requestId,
+        query: trimmed,
+        status: 'loading',
+        result: prev[targetId]?.result ?? null,
+      },
+    }));
+
+    try {
+      const res = await fetch(`http://localhost:8080/api/v1/search?q=${encodeURIComponent(trimmed)}`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) {
+        const errResult: AiSearchResult = {
+          query: trimmed,
+          aiAnswer: { text: '', citations: [], hasSufficientEvidence: false, synthesized: false },
+          sources: [],
+          webResults: [],
+          relatedQueries: [],
+          backendStatus: 'offline',
+          isOfflineFallback: true,
+          backendMessage: `Muthu Search Backend returned HTTP ${res.status}.`,
+        };
+        const nextState: TabSearchState = {
+          tabId: targetId,
+          requestId,
+          query: trimmed,
+          status: 'error',
+          result: errResult,
+          errorMessage: errResult.backendMessage,
+        };
+        setTabSearchStates((prev) => ({ ...prev, [targetId]: nextState }));
+        return nextState;
+      }
+      const raw = (await res.json()) as AiSearchResult;
+      const status = raw.sources?.length || raw.webResults?.length || raw.aiAnswer?.text ? 'success' : 'empty';
+      const nextState: TabSearchState = {
+        tabId: targetId,
+        requestId,
+        query: trimmed,
+        status,
+        result: { ...raw, backendStatus: 'online', isOfflineFallback: false },
+      };
+      setTabSearchStates((prev) => ({ ...prev, [targetId]: nextState }));
+      return nextState;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Search backend unreachable';
+      const errResult: AiSearchResult = {
+        query: trimmed,
+        aiAnswer: { text: '', citations: [], hasSufficientEvidence: false, synthesized: false },
+        sources: [],
+        webResults: [],
+        relatedQueries: [],
+        backendStatus: 'offline',
+        isOfflineFallback: true,
+        backendMessage: `Muthu Search Backend is unreachable: ${msg}`,
+      };
+      const nextState: TabSearchState = {
+        tabId: targetId,
+        requestId,
+        query: trimmed,
+        status: 'error',
+        result: errResult,
+        errorMessage: errResult.backendMessage,
+      };
+      setTabSearchStates((prev) => ({ ...prev, [targetId]: nextState }));
+      return nextState;
+    }
+  }, [activeTabId, tabs]);
+
   const navigateTo = useCallback((url: string) => {
-    const targetUrl = normalizeClientUrl(url);
+    const targetUrl = normalizeClientUrl(url, settings.searchEngine);
     const api = getApi();
     const targetId = activeTabId || tabs.find((t) => t.status === 'active')?.id || tabs[0]?.id || '';
 
     if (api) {
       api.navigateTo(targetId, targetUrl).catch((err) => console.warn('[useIpc] navigateTo error:', err));
+    } else if (targetUrl.toLowerCase().startsWith('muthu://search')) {
+      try {
+        const parsed = new URL(targetUrl);
+        const q = parsed.searchParams.get('q') ?? '';
+        void executeSearch(q, targetId || 'tab-google');
+      } catch {
+        // ignore invalid search URL
+      }
     }
 
     // Always update local React tabs state so web standalone mode and active state sync instantly
@@ -366,7 +543,7 @@ export function useIpc(): IpcState & {
         return t;
       });
     });
-  }, [activeTabId, tabs]);
+  }, [activeTabId, tabs, settings.searchEngine, executeSearch]);
 
   const goBack = useCallback(() => {
     const api = getApi();
@@ -392,17 +569,75 @@ export function useIpc(): IpcState & {
     if (api) api.stopLoading(targetId).catch((err) => console.warn('[useIpc] stopLoading error:', err));
   }, [activeTabId, tabs]);
 
-  const vpnEnable = useCallback((region: string) => {
+  const setLayout = useCallback(async (layout: Partial<BrowserLayoutRequest>): Promise<BrowserLayoutState | null> => {
     const api = getApi();
-    if (api) {
-      api.vpnEnable(region as VpnRegion).then((newStatus) => {
-        if (newStatus) setVpnStatus(newStatus);
-      }).catch(() => {
-        setVpnStatus({ enabled: false, region: region as VpnRegion, state: 'error', endpoint: 'Not configured', message: 'VPN setup failed.' });
-      });
-    } else {
-      setVpnStatus({ enabled: false, region: region as VpnRegion, state: 'error', endpoint: 'Not available in browser preview.' });
+    if (api?.setLayout) {
+      return api.setLayout(layout);
     }
+    if (api?.setToolbarHeight && typeof layout.toolbarVisualHeight === 'number') {
+      await api.setToolbarHeight(layout.toolbarVisualHeight);
+    }
+    return null;
+  }, []);
+
+  const vpnSelectProfile = useCallback(async () => {
+    const api = getApi();
+    if (api?.vpnSelectProfile) {
+      const res = await api.vpnSelectProfile();
+      if (res) {
+        setVpnProfiles(res.profiles || []);
+        setActiveVpnProfileId(res.activeProfileId ?? null);
+        if (res.status) setVpnStatus(res.status);
+      }
+      return res;
+    }
+    return {
+      canceled: true,
+      error: 'WireGuard profile selection is available in the desktop Electron app.',
+      profiles: vpnProfiles,
+      activeProfileId: activeVpnProfileId,
+    };
+  }, [vpnProfiles, activeVpnProfileId]);
+
+  const vpnSetActiveProfile = useCallback(async (profileId: string) => {
+    const api = getApi();
+    if (api?.vpnSetActiveProfile) {
+      const res = await api.vpnSetActiveProfile(profileId);
+      if (res) {
+        setVpnProfiles(res.profiles || []);
+        setActiveVpnProfileId(res.activeProfileId ?? null);
+      }
+    }
+  }, []);
+
+  const vpnRemoveProfile = useCallback(async (profileId: string) => {
+    const api = getApi();
+    if (api?.vpnRemoveProfile) {
+      const res = await api.vpnRemoveProfile(profileId);
+      if (res) {
+        setVpnProfiles(res.profiles || []);
+        setActiveVpnProfileId(res.activeProfileId ?? null);
+      }
+    }
+  }, []);
+
+  const vpnEnable = useCallback(async (arg?: VpnRegion | { region?: VpnRegion; profileId?: string }) => {
+    const api = getApi();
+    const targetRegion: VpnRegion = typeof arg === 'string' ? arg : (arg?.region || 'US');
+    if (api) {
+      try {
+        const newStatus = await api.vpnEnable(arg as any);
+        if (newStatus) setVpnStatus(newStatus);
+        return newStatus;
+      } catch {
+        const failStatus: VpnStatus = { enabled: false, region: targetRegion, state: 'error', endpoint: 'Not configured', message: 'VPN setup failed.' };
+        setVpnStatus(failStatus);
+        return failStatus;
+      }
+    }
+    const previewErr: VpnStatus = { enabled: false, region: targetRegion, state: 'error', endpoint: 'Not available in browser preview.' };
+    setVpnStatus(previewErr);
+    return previewErr;
   }, []);
 
   const vpnDisable = useCallback(() => {
@@ -574,10 +809,65 @@ export function useIpc(): IpcState & {
     return true;
   }, []);
 
+  const authRefreshStatus = useCallback(async (): Promise<OAuthStatusSummary> => {
+    const api = getApi();
+    if (api?.authGetStatus) {
+      const status = await api.authGetStatus();
+      if (status) setAuthStatus(status);
+      return status;
+    }
+    return authStatus;
+  }, [authStatus]);
+
+  const authSignIn = useCallback(async (options?: { clientId?: string; scopes?: string[] }): Promise<AuthFlowResult> => {
+    const api = getApi();
+    if (!api?.authGoogleSignIn) {
+      return {
+        success: false,
+        authenticated: false,
+        websiteSessionSupported: false,
+        error: 'Desktop Google OAuth requires the Electron desktop shell.',
+      };
+    }
+    const result = await api.authGoogleSignIn(options);
+    await authRefreshStatus();
+    return result;
+  }, [authRefreshStatus]);
+
+  const authRefresh = useCallback(async (): Promise<AuthFlowResult> => {
+    const api = getApi();
+    if (!api?.authRefreshToken) {
+      return {
+        success: false,
+        authenticated: false,
+        websiteSessionSupported: false,
+        error: 'Token refresh requires the Electron desktop shell.',
+      };
+    }
+    const result = await api.authRefreshToken();
+    await authRefreshStatus();
+    return result;
+  }, [authRefreshStatus]);
+
+  const authSignOut = useCallback(async (): Promise<OAuthStatusSummary> => {
+    const api = getApi();
+    if (api?.authSignOut) {
+      const next = await api.authSignOut();
+      if (next) setAuthStatus(next);
+      return next;
+    }
+    setAuthStatus(DEFAULT_AUTH_STATUS);
+    return DEFAULT_AUTH_STATUS;
+  }, []);
+
   return {
     tabs,
     activeTabId,
     vpnStatus,
+    vpnProfiles,
+    activeVpnProfileId,
+    authStatus,
+    tabSearchStates,
     adBlockStats,
     memoryStats,
     downloads,
@@ -594,8 +884,12 @@ export function useIpc(): IpcState & {
     goForward,
     reload,
     stopLoading,
+    setLayout,
     vpnEnable,
     vpnDisable,
+    vpnSelectProfile,
+    vpnSetActiveProfile,
+    vpnRemoveProfile,
     proxyEnable,
     proxyDisable,
     restoreTab,
@@ -614,6 +908,7 @@ export function useIpc(): IpcState & {
     respondPermission,
     getSitePrivacyStats,
     toggleSiteShield,
+    executeSearch,
     aiSearch,
     aiSummarizePage,
     aiExplainText,
@@ -621,5 +916,9 @@ export function useIpc(): IpcState & {
     aiExtractPoints,
     runBenchmark,
     openExternalAuth,
+    authSignIn,
+    authRefresh,
+    authSignOut,
+    authRefreshStatus,
   };
 }

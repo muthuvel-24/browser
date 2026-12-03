@@ -49,14 +49,14 @@ class HybridSearchServiceTest {
 
     @Test
     void mockedKeywordOnlyDoesNotLabelAsHybridOrFabricateAiAnswer() {
-        // [MOCKED REPOSITORY]: Vector index empty (0 embedded docs) -> keyword_only mode
+        // [MOCKED REPOSITORY]: Vector index empty (0 matching embedded docs) -> keyword_only mode
         Mockito.when(documentRepository.searchKeyword(eq("privacy"), anyInt())).thenReturn(List.<Object[]>of(
                 row("id-1", "https://example.org/privacy", "Privacy Architecture", "Strict isolation details", "example.org", 0.75)
         ));
-        Mockito.when(documentRepository.countEmbeddedDocuments()).thenReturn(0L);
+        Mockito.when(documentRepository.countMatchingEmbeddedDocuments("nomic-embed-text", 768)).thenReturn(0L);
 
         EmbeddingService offlineEmbedding = new EmbeddingService(
-                "ollama", "http://127.0.0.1:1", "all-minilm", 384, true,
+                "ollama", "http://127.0.0.1:1", "nomic-embed-text", 768, true,
                 HttpClient.newHttpClient(), new com.fasterxml.jackson.databind.ObjectMapper()
         );
         HybridSearchService service = new HybridSearchService(documentRepository, offlineEmbedding);
@@ -74,15 +74,15 @@ class HybridSearchServiceTest {
         assertFalse(res.getAiAnswer().isSynthesized(), "Must never claim AI synthesis without a live LLM");
         assertFalse(res.getAiAnswer().isHasSufficientEvidence());
         assertTrue(res.getAiAnswer().getCitations().isEmpty(), "Must not fabricate citations");
-        Mockito.verify(documentRepository, Mockito.never()).searchVector(anyString(), anyInt());
+        Mockito.verify(documentRepository, Mockito.never()).searchVector(anyString(), anyString(), anyInt(), anyInt());
     }
 
     @Test
-    void realHttpEmbeddingAndMockedPgVectorCombineViaReciprocalRankFusion() throws Exception {
-        // [REAL LOCAL HTTP EMBEDDING SERVER + MOCKED PGVECTOR REPOSITORY]
+    void realHttp768EmbeddingAndMockedPgVectorCombineViaReciprocalRankFusion() throws Exception {
+        // [REAL LOCAL HTTP EMBEDDING SERVER (768-dim nomic-embed-text) + MOCKED PGVECTOR REPOSITORY]
         HttpServer ollamaMock = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         ollamaMock.createContext("/api/embeddings", exchange -> {
-            byte[] payload = ("{\"embedding\":" + jsonFloatArray(384, 0.125f) + "}").getBytes(StandardCharsets.UTF_8);
+            byte[] payload = ("{\"embedding\":" + jsonFloatArray(768, 0.125f) + "}").getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, payload.length);
             try (OutputStream os = exchange.getResponseBody()) {
@@ -94,19 +94,17 @@ class HybridSearchServiceTest {
         try {
             int port = ollamaMock.getAddress().getPort();
             EmbeddingService embeddingService = new EmbeddingService(
-                    "ollama", "http://127.0.0.1:" + port, "all-minilm", 384, true,
+                    "ollama", "http://127.0.0.1:" + port, "nomic-embed-text", 768, true,
                     HttpClient.newHttpClient(), new com.fasterxml.jackson.databind.ObjectMapper()
             );
 
             // Doc B ranks #2 in keyword, #2 in vector (dual signal) -> RRF(k=60) = 2/62 = 0.03226
-            // Doc A ranks #1 in keyword only -> RRF = 1/61 = 0.01639
-            // Doc C ranks #1 in vector only -> RRF = 1/61 = 0.01639
-            Mockito.when(documentRepository.countEmbeddedDocuments()).thenReturn(3L);
+            Mockito.when(documentRepository.countMatchingEmbeddedDocuments("nomic-embed-text", 768)).thenReturn(3L);
             Mockito.when(documentRepository.searchKeyword(eq("quantum privacy"), anyInt())).thenReturn(List.of(
                     row("doc-a", "https://a.example", "Keyword Top", "Keyword snippet", "a.example", 0.9),
                     row("doc-b", "https://b.example", "Dual Overlap", "Both matched", "b.example", 0.5)
             ));
-            Mockito.when(documentRepository.searchVector(anyString(), anyInt())).thenReturn(List.of(
+            Mockito.when(documentRepository.searchVector(anyString(), eq("nomic-embed-text"), eq(768), anyInt())).thenReturn(List.of(
                     row("doc-c", "https://c.example", "Vector Top", "Semantic match", "c.example", 0.94),
                     row("doc-b", "https://b.example", "Dual Overlap", "Both matched", "b.example", 0.88)
             ));
@@ -143,11 +141,19 @@ class HybridSearchServiceTest {
     }
 
     @Test
-    void realHttpEmbeddingRejectsDimensionMismatchAndFailsClosedToKeywordOnly() throws Exception {
-        // [REAL LOCAL HTTP SERVER RETURNING WRONG 768 DIMENSIONS]
+    void realHttpEmbeddingRejectsDimensionMismatch384When768Expected() throws Exception {
+        // [REAL LOCAL HTTP SERVER RETURNING WRONG 384 DIMENSIONS WHEN 768 EXPECTED]
         HttpServer wrongDimServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        wrongDimServer.createContext("/api/tags", exchange -> {
+            byte[] payload = "{\"models\":[{\"name\":\"all-minilm:latest\"}]}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(payload);
+            }
+        });
         wrongDimServer.createContext("/api/embeddings", exchange -> {
-            byte[] payload = ("{\"embedding\":" + jsonFloatArray(768, 0.25f) + "}").getBytes(StandardCharsets.UTF_8);
+            byte[] payload = ("{\"embedding\":" + jsonFloatArray(384, 0.25f) + "}").getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, payload.length);
             try (OutputStream os = exchange.getResponseBody()) {
@@ -159,21 +165,29 @@ class HybridSearchServiceTest {
         try {
             int port = wrongDimServer.getAddress().getPort();
             EmbeddingService embeddingService = new EmbeddingService(
-                    "ollama", "http://127.0.0.1:" + port, "nomic-embed-text", 384, true,
+                    "ollama", "http://127.0.0.1:" + port, "all-minilm", 768, true,
                     HttpClient.newHttpClient(), new com.fasterxml.jackson.databind.ObjectMapper()
             );
 
             assertTrue(embeddingService.generateEmbedding("test query").isEmpty(),
-                    "Dimension mismatch (768 != 384) must reject vector instead of crashing pgvector cast");
+                    "Dimension mismatch (384 != 768) must reject vector instead of crashing pgvector cast");
 
-            Mockito.when(documentRepository.countEmbeddedDocuments()).thenReturn(10L);
+            EmbeddingService.EmbeddingReadiness readiness = embeddingService.checkReadiness();
+            assertTrue(readiness.reachable());
+            assertTrue(readiness.modelPresent());
+            assertFalse(readiness.dimensionMatch());
+            assertEquals(384, readiness.observedDimensions());
+            assertEquals(768, readiness.expectedDimensions());
+            assertFalse(readiness.isReady());
+
+            Mockito.when(documentRepository.countMatchingEmbeddedDocuments("all-minilm", 768)).thenReturn(10L);
             Mockito.when(documentRepository.searchKeyword(eq("test"), anyInt())).thenReturn(Collections.emptyList());
 
             HybridSearchService service = new HybridSearchService(documentRepository, embeddingService);
             SearchResponseDto res = service.search("test");
             assertEquals("keyword_only", res.getSearchMode());
             assertFalse(res.isVectorSearchUsed());
-            Mockito.verify(documentRepository, Mockito.never()).searchVector(anyString(), anyInt());
+            Mockito.verify(documentRepository, Mockito.never()).searchVector(anyString(), anyString(), anyInt(), anyInt());
         } finally {
             wrongDimServer.stop(0);
         }
@@ -190,11 +204,11 @@ class HybridSearchServiceTest {
     }
 
     @Test
-    void mockedCrawlerGeneratesAndStoresVectorEmbeddingViaRealHttpEndpoint() throws Exception {
+    void mockedCrawlerGeneratesAndStores768DimVectorWithModelMetadata() throws Exception {
         // [REAL LOOPBACK EMBEDDING SERVER + MOCKED REPOSITORY]
         HttpServer embedServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         embedServer.createContext("/api/embeddings", exchange -> {
-            byte[] payload = ("{\"embedding\":" + jsonFloatArray(384, 0.42f) + "}").getBytes(StandardCharsets.UTF_8);
+            byte[] payload = ("{\"embedding\":" + jsonFloatArray(768, 0.42f) + "}").getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, payload.length);
             try (OutputStream os = exchange.getResponseBody()) {
@@ -206,7 +220,7 @@ class HybridSearchServiceTest {
         try {
             int port = embedServer.getAddress().getPort();
             EmbeddingService realEmbedding = new EmbeddingService(
-                    "ollama", "http://127.0.0.1:" + port, "all-minilm", 384, true,
+                    "ollama", "http://127.0.0.1:" + port, "nomic-embed-text", 768, true,
                     HttpClient.newHttpClient(), new com.fasterxml.jackson.databind.ObjectMapper()
             );
 
@@ -221,9 +235,11 @@ class HybridSearchServiceTest {
             documentRepository.save(entity);
             Optional<float[]> generated = realEmbedding.generateEmbedding("Title\nBody");
             assertTrue(generated.isPresent());
+            assertEquals(768, generated.get().length);
             String literal = EmbeddingService.toPgVectorLiteral(generated.get());
-            documentRepository.updateEmbedding("id-1", literal);
-            Mockito.verify(documentRepository).updateEmbedding(eq("id-1"), argThat(s -> s.startsWith("[0.42,")));
+            documentRepository.updateEmbeddingMetadata("id-1", literal, "nomic-embed-text", 768);
+            Mockito.verify(documentRepository).updateEmbeddingMetadata(
+                    eq("id-1"), argThat(s -> s.startsWith("[0.42,")), eq("nomic-embed-text"), eq(768));
         } finally {
             embedServer.stop(0);
         }

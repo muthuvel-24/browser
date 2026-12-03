@@ -6,6 +6,7 @@ const config: ForgeConfig = {
     name: 'Muthu Browser',
     executableName: 'Muthu Browser',
     asar: true,
+    extraResource: ['resources/backend-config.json'],
   },
   makers: [
     {

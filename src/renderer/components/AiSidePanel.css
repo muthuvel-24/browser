@@ -1,6 +1,6 @@
 .ai-side-panel {
   position: fixed;
-  top: 76px;
+  top: var(--chrome-content-top, 110px);
   right: 0;
   bottom: 0;
   width: 360px;

@@ -48,6 +48,11 @@ export interface GoogleOAuthOptions {
   listenPort?: number;
 }
 
+export interface SanitizedOAuthAccount {
+  email?: string;
+  name?: string;
+}
+
 export interface StoredOAuthTokens {
   accessToken: string;
   refreshToken?: string;
@@ -58,6 +63,7 @@ export interface StoredOAuthTokens {
   expiresAt: number;
   obtainedAt: number;
   clientId: string;
+  account?: SanitizedOAuthAccount;
 }
 
 export interface AuthFlowResult {
@@ -69,6 +75,7 @@ export interface AuthFlowResult {
   hasRefreshToken?: boolean;
   storageBackend?: 'os-safe-storage' | 'memory-only';
   websiteSessionSupported: false;
+  account?: SanitizedOAuthAccount | null;
   note?: string;
   error?: string;
 }
@@ -76,11 +83,14 @@ export interface AuthFlowResult {
 export interface OAuthStatusSummary {
   authenticated: boolean;
   expired: boolean;
+  needsReauth: boolean;
   expiresAt?: number;
   scope?: string;
   hasRefreshToken: boolean;
   storageBackend: 'os-safe-storage' | 'memory-only';
   websiteSessionSupported: false;
+  account?: SanitizedOAuthAccount | null;
+  lastError?: string;
   note: string;
 }
 
@@ -218,10 +228,40 @@ function timingSafeStateEqual(a: string | null | undefined, b: string | null | u
 const WEBSITE_SESSION_NOTE =
   'Google OAuth authorizes Muthu Browser application features via the system default browser (RFC 8252). It does not sign in or inject cookies into embedded webview tabs on accounts.google.com or Google websites.';
 
+function extractSanitizedClaimsFromIdToken(idToken?: string): SanitizedOAuthAccount | undefined {
+  if (!idToken || typeof idToken !== 'string') return undefined;
+  const parts = idToken.split('.');
+  if (parts.length < 2 || !parts[1]) return undefined;
+  try {
+    const jsonText = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const claims = JSON.parse(jsonText) as Record<string, unknown>;
+    if (!claims || typeof claims !== 'object') return undefined;
+
+    const email =
+      typeof claims.email === 'string' && claims.email.trim().includes('@')
+        ? claims.email.trim().slice(0, 160)
+        : undefined;
+    const rawName =
+      typeof claims.name === 'string' && claims.name.trim()
+        ? claims.name.trim()
+        : [claims.given_name, claims.family_name]
+            .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+            .join(' ')
+            .trim();
+    const name = rawName ? rawName.slice(0, 120) : undefined;
+    if (!email && !name) return undefined;
+    return { email, name };
+  } catch {
+    return undefined;
+  }
+}
+
 export class GoogleOAuthService {
   private activeServer: http.Server | null = null;
   private currentVerifier: string | null = null;
   private currentState: string | null = null;
+  private lastError: string | undefined;
+  private readonly statusListeners = new Set<(status: OAuthStatusSummary) => void>();
   private readonly tokenStore: TokenStorageBackend;
   private readonly openExternalFn: (url: string) => Promise<void>;
   private readonly fetchFn: typeof fetch;
@@ -241,6 +281,24 @@ export class GoogleOAuthService {
       });
     this.fetchFn = deps.fetchFn ?? fetch;
     this.nowFn = deps.now ?? (() => Date.now());
+  }
+
+  onStatusChanged(listener: (status: OAuthStatusSummary) => void): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  private emitStatusChanged(): void {
+    const status = this.getAuthStatus();
+    for (const listener of this.statusListeners) {
+      try {
+        listener(status);
+      } catch {
+        // Ignore subscriber error
+      }
+    }
   }
 
   /**
@@ -516,6 +574,10 @@ export class GoogleOAuthService {
         ? raw.refresh_token
         : fallbackRefreshToken;
 
+    const account = extractSanitizedClaimsFromIdToken(
+      typeof raw.id_token === 'string' ? raw.id_token : undefined
+    );
+
     return {
       tokens: {
         accessToken: raw.access_token,
@@ -527,6 +589,7 @@ export class GoogleOAuthService {
         expiresAt: now + expiresIn * 1000,
         obtainedAt: now,
         clientId,
+        account,
       },
     };
   }
@@ -589,10 +652,14 @@ export class GoogleOAuthService {
 
     const validated = this.validateTokenPayload(parsedJson, params.clientId);
     if (!validated.tokens) {
+      this.lastError = validated.error || 'Token validation failed.';
+      this.emitStatusChanged();
       return { error: validated.error || 'Token validation failed.' };
     }
 
+    this.lastError = undefined;
     this.tokenStore.save(validated.tokens);
+    this.emitStatusChanged();
     return { tokens: validated.tokens };
   }
 
@@ -747,6 +814,7 @@ export class GoogleOAuthService {
             hasRefreshToken: Boolean(stored.refreshToken),
             storageBackend: this.tokenStore.backendName,
             websiteSessionSupported: false,
+            account: stored.account ?? null,
             note: WEBSITE_SESSION_NOTE,
           });
         } finally {
@@ -892,10 +960,12 @@ export class GoogleOAuthService {
     if (!response.ok) {
       const validatedErr = this.validateTokenPayload(parsedJson, clientId);
       const errMsg = validatedErr.error || `Token refresh rejected with HTTP ${response.status}.`;
+      this.lastError = errMsg;
       // Purge revoked refresh credentials on HTTP 400/401 invalid_grant
       if (response.status === 400 || response.status === 401) {
         this.tokenStore.clear();
       }
+      this.emitStatusChanged();
       return {
         success: false,
         authenticated: false,
@@ -906,6 +976,8 @@ export class GoogleOAuthService {
 
     const validated = this.validateTokenPayload(parsedJson, clientId, existing.refreshToken);
     if (!validated.tokens) {
+      this.lastError = validated.error || 'Refresh response validation failed.';
+      this.emitStatusChanged();
       return {
         success: false,
         authenticated: false,
@@ -914,7 +986,13 @@ export class GoogleOAuthService {
       };
     }
 
+    if (!validated.tokens.account && existing.account) {
+      validated.tokens.account = existing.account;
+    }
+
+    this.lastError = undefined;
     this.tokenStore.save(validated.tokens);
+    this.emitStatusChanged();
     return {
       success: true,
       authenticated: true,
@@ -924,6 +1002,7 @@ export class GoogleOAuthService {
       hasRefreshToken: Boolean(validated.tokens.refreshToken),
       storageBackend: this.tokenStore.backendName,
       websiteSessionSupported: false,
+      account: validated.tokens.account ?? null,
       note: WEBSITE_SESSION_NOTE,
     };
   }
@@ -965,22 +1044,31 @@ export class GoogleOAuthService {
       return {
         authenticated: false,
         expired: false,
+        needsReauth: Boolean(this.lastError),
         hasRefreshToken: false,
         storageBackend: this.tokenStore.backendName,
         websiteSessionSupported: false,
+        account: null,
+        lastError: this.lastError,
         note: WEBSITE_SESSION_NOTE,
       };
     }
 
     const expired = this.isTokenExpired(tokens, 0);
+    const hasRefreshToken = Boolean(tokens.refreshToken);
+    const account = tokens.account ?? extractSanitizedClaimsFromIdToken(tokens.idToken) ?? null;
+
     return {
-      authenticated: !expired || Boolean(tokens.refreshToken),
+      authenticated: !expired || hasRefreshToken,
       expired,
+      needsReauth: expired && !hasRefreshToken,
       expiresAt: tokens.expiresAt,
       scope: tokens.scope,
-      hasRefreshToken: Boolean(tokens.refreshToken),
+      hasRefreshToken,
       storageBackend: this.tokenStore.backendName,
       websiteSessionSupported: false,
+      account,
+      lastError: this.lastError,
       note: WEBSITE_SESSION_NOTE,
     };
   }
@@ -989,9 +1077,12 @@ export class GoogleOAuthService {
    * Clears stored OAuth tokens from memory and OS-backed storage.
    */
   signOut(): OAuthStatusSummary {
+    this.lastError = undefined;
     this.tokenStore.clear();
     this.cancelFlow();
-    return this.getAuthStatus();
+    const status = this.getAuthStatus();
+    this.emitStatusChanged();
+    return status;
   }
 
   /**

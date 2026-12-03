@@ -17,13 +17,24 @@ import { app, WebContentsView, session, Menu, shell, type BaseWindow } from 'ele
 import { randomUUID } from 'node:crypto';
 import path from 'path';
 import fs from 'fs';
-import type { TabRecord, TabInfo, TabStatus, FindMatchInfo } from './types';
+import type {
+  BrowserLayoutRequest,
+  BrowserLayoutState,
+  FindMatchInfo,
+  SearchEngine,
+  TabInfo,
+  TabRecord,
+  TabSearchState,
+  TabStatus,
+} from './types';
 import { getSpeedDialHtml } from './speeddial-html';
-import { stripTrackingParams, isAuthOrPopup } from './url-utils';
+import { SearchClient, type AiSearchResult } from './search-client';
+import { buildSearchTargetUrl, parseMuthuSearchUrl, stripTrackingParams, isAuthOrPopup } from './url-utils';
+import { DEFAULT_CHROME_TOP_OFFSET, validateLayoutRequest } from './ipc-auth';
 import { IPC } from '../shared/ipc-channels';
 
-/** Height in pixels reserved for the toolbar UI at the top (Tab strip + Omnibox + BookmarksBar) */
-const TOOLBAR_HEIGHT = 110;
+/** Height in pixels reserved for the docked toolbar chrome (Tab strip + Omnibox + BookmarksBar) */
+const TOOLBAR_HEIGHT = DEFAULT_CHROME_TOP_OFFSET;
 
 /** Speed Dial Data URL */
 const SPEED_DIAL_DATA_URL = 'data:text/html;charset=utf-8,' + encodeURIComponent(getSpeedDialHtml());
@@ -66,20 +77,34 @@ export class TabManager {
   /** Callback fired whenever tab state changes (tab list update → renderer) */
   public onTabsUpdated: ((tabs: TabInfo[]) => void) | null = null;
 
+  /** Callback fired whenever a tab's backend search state updates */
+  public onSearchStateUpdated: ((state: TabSearchState) => void) | null = null;
+
   /** Reference to the toolbar WebContentsView (for z-order management) */
   private toolbarView: WebContentsView | null = null;
 
   /** Closed tabs stack for reopening (Ctrl+Shift+T) */
   private closedTabs: Array<{ url: string; title: string; isPrivate: boolean }> = [];
 
+  private readonly searchClient: SearchClient;
+  private readonly getSearchEngine: () => SearchEngine;
+  private searchSeqCounter = 0;
+  private readonly searchAbortControllers = new Map<string, AbortController>();
+  private readonly replayingHistoryTabs = new Set<string>();
+
   constructor(
     window: BaseWindow,
-    private readonly configureSession?: (targetSession: Electron.Session) => Promise<void> | void
+    private readonly configureSession?: (targetSession: Electron.Session) => Promise<void> | void,
+    options?: { searchClient?: SearchClient; getSearchEngine?: () => SearchEngine }
   ) {
     this.window = window;
+    this.searchClient = options?.searchClient ?? new SearchClient();
+    this.getSearchEngine = options?.getSearchEngine ?? (() => 'muthu');
 
-    // Recalculate bounds when window is resized
+    // Recalculate bounds for toolbar and all tabs when window resizes/maximizes/restores
     this.window.on('resize', () => this.updateAllBounds());
+    this.window.on('maximize', () => this.updateAllBounds());
+    this.window.on('unmaximize', () => this.updateAllBounds());
   }
 
   /**
@@ -121,19 +146,26 @@ export class TabManager {
     const sessionReady = Promise.resolve(this.configureSession?.(tabSession));
     view.webContents.setUserAgent(CHROME_UA);
 
+    const parsedInitialSearch = parseMuthuSearchUrl(targetUrl);
+
     // Create the tab record
     const record: TabRecord = {
       id: tabId,
       url: targetUrl,
-      title: isPrivate ? 'Private Tab' : 'New Tab',
+      title: parsedInitialSearch.isSearch
+        ? (parsedInitialSearch.query ? `${parsedInitialSearch.query} - Muthu Search` : 'Muthu Search')
+        : (isPrivate ? 'Private Tab' : 'New Tab'),
       favicon: '',
       status: 'active',
       isLoading: true,
       isPrivate,
       lastActiveTime: Date.now(),
       scrollPosition: { x: 0, y: 0 },
-      historyEntries: [],
-      historyIndex: -1,
+      historyEntries: parsedInitialSearch.isSearch
+        ? [{ url: targetUrl, title: parsedInitialSearch.query ? `${parsedInitialSearch.query} - Muthu Search` : 'Muthu Search' }]
+        : [],
+      historyIndex: parsedInitialSearch.isSearch ? 0 : -1,
+      searchState: null,
     };
 
     this.tabs.set(tabId, record);
@@ -152,14 +184,21 @@ export class TabManager {
 
     if (actualUrl === SPEED_DIAL_DATA_URL) {
       record.title = 'Speed Dial';
+      record.historyEntries = [{ url: 'speeddial', title: 'Speed Dial' }];
+      record.historyIndex = 0;
     }
 
-    // Ensure session proxy/security configuration finishes before initial network navigation
-    void sessionReady.then(() =>
-      view.webContents.loadURL(actualUrl)
-    ).catch((error: Error) => {
-      this.handleNavigationFailure(tabId, actualUrl, error);
-    });
+    if (parsedInitialSearch.isSearch) {
+      void sessionReady.then(() => view.webContents.loadURL(SPEED_DIAL_DATA_URL)).catch(() => {});
+      void this.executeSearchForTab(tabId, parsedInitialSearch.query);
+    } else {
+      // Ensure session proxy/security configuration finishes before initial network navigation
+      void sessionReady.then(() =>
+        view.webContents.loadURL(actualUrl)
+      ).catch((error: Error) => {
+        this.handleNavigationFailure(tabId, actualUrl, error);
+      });
+    }
 
     // Switch to the new tab
     this.switchTab(tabId);
@@ -205,26 +244,8 @@ export class TabManager {
     targetRecord.lastActiveTime = Date.now();
     this.activeTabId = tabId;
 
-    // Update z-order: remove all tab views, add only the active one,
-    // then ensure toolbar is on top
-    for (const [id, view] of this.views.entries()) {
-      if (id !== tabId) {
-        try {
-          this.window.contentView.removeChildView(view);
-        } catch { /* View may already be removed */ }
-      }
-    }
-
-    const activeView = this.views.get(tabId);
-    if (activeView) {
-      this.window.contentView.addChildView(activeView);
-      this.updateViewBounds(activeView);
-    }
-
-    // Keep toolbar on top
-    if (this.toolbarView) {
-      this.window.contentView.addChildView(this.toolbarView);
-    }
+    // Update z-order and visibility based on coversContentViewport / internal muthu://search route
+    this.syncChildViewOrdering();
 
     this.broadcastTabsUpdate();
   }
@@ -235,6 +256,7 @@ export class TabManager {
    * Close a tab and destroy its WebContents.
    */
   closeTab(tabId: string): void {
+    this.cancelSearchForTab(tabId);
     const closingRecord = this.tabs.get(tabId);
     const view = this.views.get(tabId);
 
@@ -362,23 +384,62 @@ export class TabManager {
   // ─── Navigation ─────────────────────────────────────────────────
 
   /**
-   * Navigate the specified tab to a URL.
+  /**
+   * Navigate the specified tab to a URL or internal `muthu://search?q=...` route.
    */
-  navigateTo(tabId: string, url: string): void {
+  navigateTo(tabId: string, url: string, options: { fromHistory?: boolean } = {}): void {
     const view = this.views.get(tabId);
-    if (!isWebContentsAlive(view)) return;
+    const record = this.tabs.get(tabId);
+    if (!isWebContentsAlive(view) || !record) return;
+
+    const parsedSearch = parseMuthuSearchUrl(url);
+    if (parsedSearch.isSearch) {
+      const normalizedSearchUrl = `muthu://search?q=${encodeURIComponent(parsedSearch.query)}`;
+      const title = parsedSearch.query ? `${parsedSearch.query} - Muthu Search` : 'Muthu Search';
+      try {
+        view.webContents.stop();
+      } catch { /* ignore */ }
+
+      record.url = normalizedSearchUrl;
+      record.title = title;
+
+      if (!options.fromHistory) {
+        if (record.historyIndex < record.historyEntries.length - 1) {
+          record.historyEntries = record.historyEntries.slice(0, record.historyIndex + 1);
+        }
+        record.historyEntries.push({ url: normalizedSearchUrl, title });
+        record.historyIndex = record.historyEntries.length - 1;
+      }
+
+      this.syncChildViewOrdering();
+      void this.executeSearchForTab(tabId, parsedSearch.query);
+      return;
+    }
+
+    this.cancelSearchForTab(tabId);
+    record.searchState = null;
 
     const actualUrl = (url === 'speeddial' || url === 'about:blank' || !url)
       ? SPEED_DIAL_DATA_URL
       : url;
 
-    const record = this.tabs.get(tabId);
-    if (record) {
-      record.isLoading = true;
-      record.url = (actualUrl === SPEED_DIAL_DATA_URL) ? 'speeddial' : actualUrl;
-      if (actualUrl === SPEED_DIAL_DATA_URL) {
-        record.title = 'Speed Dial';
-      }
+    if (options.fromHistory) {
+      this.replayingHistoryTabs.add(tabId);
+    }
+
+    record.isLoading = true;
+    record.url = (actualUrl === SPEED_DIAL_DATA_URL) ? 'speeddial' : actualUrl;
+    if (actualUrl === SPEED_DIAL_DATA_URL) {
+      record.title = 'Speed Dial';
+    }
+
+    this.syncChildViewOrdering();
+    const currentWcUrl = view.webContents.getURL();
+    if (options.fromHistory && actualUrl === SPEED_DIAL_DATA_URL && isSpeedDialUrl(currentWcUrl)) {
+      this.replayingHistoryTabs.delete(tabId);
+      record.isLoading = false;
+      this.broadcastTabsUpdate();
+      return;
     }
 
     void view.webContents.loadURL(actualUrl).catch((error: Error) => {
@@ -388,9 +449,124 @@ export class TabManager {
     this.broadcastTabsUpdate();
   }
 
+  public async executeSearchForTab(tabId: string, rawQuery: string): Promise<TabSearchState | null> {
+    const record = this.tabs.get(tabId);
+    if (!record) return null;
+
+    const query = rawQuery.trim();
+    const requestId = ++this.searchSeqCounter;
+    this.cancelSearchForTab(tabId);
+
+    const normalizedSearchUrl = `muthu://search?q=${encodeURIComponent(query)}`;
+    record.url = normalizedSearchUrl;
+    record.title = query ? `${query} - Muthu Search` : 'Muthu Search';
+
+    if (!query) {
+      const emptyState: TabSearchState = {
+        tabId,
+        requestId,
+        query: '',
+        status: 'empty',
+        result: null,
+        errorMessage: 'Enter a search query to search.',
+      };
+      record.isLoading = false;
+      record.searchState = emptyState;
+      this.broadcastTabsUpdate();
+      this.onSearchStateUpdated?.(emptyState);
+      return emptyState;
+    }
+
+    const controller = new AbortController();
+    this.searchAbortControllers.set(tabId, controller);
+
+    const loadingState: TabSearchState = {
+      tabId,
+      requestId,
+      query,
+      status: 'loading',
+      result: record.searchState?.result ?? null,
+    };
+    record.isLoading = true;
+    record.searchState = loadingState;
+    this.broadcastTabsUpdate();
+    this.onSearchStateUpdated?.(loadingState);
+
+    const result: AiSearchResult = await this.searchClient.search(query, {
+      timeoutMs: 6000,
+      signal: controller.signal,
+    });
+
+    if (this.searchAbortControllers.get(tabId) === controller) {
+      this.searchAbortControllers.delete(tabId);
+    }
+
+    const latestRecord = this.tabs.get(tabId);
+    if (
+      !latestRecord ||
+      latestRecord.searchState?.requestId !== requestId ||
+      !parseMuthuSearchUrl(latestRecord.url).isSearch
+    ) {
+      // Stale request superseded by newer query or tab navigation away from muthu://search
+      return null;
+    }
+
+    let finalState: TabSearchState;
+    if (result.backendStatus === 'offline') {
+      finalState = {
+        tabId,
+        requestId,
+        query,
+        status: 'error',
+        result,
+        errorMessage: result.backendMessage || 'Muthu Search backend is unavailable.',
+      };
+    } else if (
+      result.sources.length === 0 &&
+      result.webResults.length === 0 &&
+      !result.aiAnswer?.text?.trim()
+    ) {
+      finalState = {
+        tabId,
+        requestId,
+        query,
+        status: 'empty',
+        result,
+      };
+    } else {
+      finalState = {
+        tabId,
+        requestId,
+        query,
+        status: 'success',
+        result,
+      };
+    }
+
+    latestRecord.isLoading = false;
+    latestRecord.searchState = finalState;
+    this.broadcastTabsUpdate();
+    this.onSearchStateUpdated?.(finalState);
+    return finalState;
+  }
+
+  private cancelSearchForTab(tabId: string): void {
+    const controller = this.searchAbortControllers.get(tabId);
+    if (controller) {
+      try {
+        controller.abort();
+      } catch {
+        // ignore abort errors
+      }
+      this.searchAbortControllers.delete(tabId);
+    }
+  }
+
   /** Focus the active tab's webContents */
   focusActiveTab(): void {
     if (!this.activeTabId) return;
+    const activeRecord = this.tabs.get(this.activeTabId);
+    if (activeRecord && parseMuthuSearchUrl(activeRecord.url).isSearch) return;
     const view = this.views.get(this.activeTabId);
     if (isWebContentsAlive(view)) {
       view.webContents.focus();
@@ -399,29 +575,69 @@ export class TabManager {
 
   goBack(tabId: string): void {
     const view = this.views.get(tabId);
-    if (isWebContentsAlive(view)) {
-      try {
-        if (view.webContents.navigationHistory.canGoBack()) {
-          view.webContents.navigationHistory.goBack();
-        }
-      } catch { /* ignore */ }
-      setTimeout(() => this.broadcastTabsUpdate(), 100);
+    const record = this.tabs.get(tabId);
+    if (!isWebContentsAlive(view) || !record) return;
+
+    if (record.historyIndex > 0) {
+      const targetIndex = record.historyIndex - 1;
+      const targetEntry = record.historyEntries[targetIndex];
+      const currentEntry = record.historyEntries[record.historyIndex];
+      if (
+        parseMuthuSearchUrl(currentEntry?.url || '').isSearch ||
+        parseMuthuSearchUrl(targetEntry?.url || '').isSearch
+      ) {
+        record.historyIndex = targetIndex;
+        this.navigateTo(tabId, targetEntry.url, { fromHistory: true });
+        return;
+      }
+      record.historyIndex = targetIndex;
     }
+
+    try {
+      if (view.webContents.navigationHistory.canGoBack()) {
+        this.replayingHistoryTabs.add(tabId);
+        view.webContents.navigationHistory.goBack();
+      }
+    } catch { /* ignore */ }
+    setTimeout(() => this.broadcastTabsUpdate(), 100);
   }
 
   goForward(tabId: string): void {
     const view = this.views.get(tabId);
-    if (isWebContentsAlive(view)) {
-      try {
-        if (view.webContents.navigationHistory.canGoForward()) {
-          view.webContents.navigationHistory.goForward();
-        }
-      } catch { /* ignore */ }
-      setTimeout(() => this.broadcastTabsUpdate(), 100);
+    const record = this.tabs.get(tabId);
+    if (!isWebContentsAlive(view) || !record) return;
+
+    if (record.historyIndex >= 0 && record.historyIndex < record.historyEntries.length - 1) {
+      const targetIndex = record.historyIndex + 1;
+      const targetEntry = record.historyEntries[targetIndex];
+      const currentEntry = record.historyEntries[record.historyIndex];
+      if (
+        parseMuthuSearchUrl(currentEntry?.url || '').isSearch ||
+        parseMuthuSearchUrl(targetEntry?.url || '').isSearch
+      ) {
+        record.historyIndex = targetIndex;
+        this.navigateTo(tabId, targetEntry.url, { fromHistory: true });
+        return;
+      }
+      record.historyIndex = targetIndex;
     }
+
+    try {
+      if (view.webContents.navigationHistory.canGoForward()) {
+        this.replayingHistoryTabs.add(tabId);
+        view.webContents.navigationHistory.goForward();
+      }
+    } catch { /* ignore */ }
+    setTimeout(() => this.broadcastTabsUpdate(), 100);
   }
 
   reload(tabId: string): void {
+    const record = this.tabs.get(tabId);
+    if (record && parseMuthuSearchUrl(record.url).isSearch) {
+      const parsed = parseMuthuSearchUrl(record.url);
+      void this.executeSearchForTab(tabId, parsed.query);
+      return;
+    }
     const view = this.views.get(tabId);
     if (isWebContentsAlive(view)) {
       try {
@@ -605,58 +821,122 @@ export class TabManager {
 
   // ─── Layout ─────────────────────────────────────────────────────
 
-  private toolbarHeight: number = TOOLBAR_HEIGHT;
+  private toolbarVisualHeight: number = TOOLBAR_HEIGHT;
+  private contentTopOffset: number = TOOLBAR_HEIGHT;
+  private coversContentViewport = false;
+
+  public getLayoutState(): BrowserLayoutState {
+    const bounds = this.window.getContentBounds();
+    const maxHeight = Math.max(TOOLBAR_HEIGHT, bounds.height);
+    const effectiveOffset = Math.min(Math.max(this.contentTopOffset, TOOLBAR_HEIGHT), maxHeight);
+    const effectiveVisual = this.coversContentViewport
+      ? maxHeight
+      : Math.min(Math.max(this.toolbarVisualHeight, effectiveOffset), maxHeight);
+    return {
+      toolbarVisualHeight: effectiveVisual,
+      contentTopOffset: effectiveOffset,
+      coversContentViewport: this.coversContentViewport,
+      windowWidth: bounds.width,
+      windowHeight: bounds.height,
+    };
+  }
 
   /**
-   * Adjust the active tab bounds when toolbar height changes (e.g. infobars).
+   * Decouple toolbar visual height (menus, popovers, panels, full-viewport pages) from
+   * webpage contentTopOffset (tab strip + navbar + optional docked banners).
+   */
+  public setLayout(request: Partial<BrowserLayoutRequest>): BrowserLayoutState {
+    const bounds = this.window.getContentBounds();
+    const validated = validateLayoutRequest(
+      {
+        toolbarVisualHeight: request.toolbarVisualHeight ?? this.toolbarVisualHeight,
+        contentTopOffset: request.contentTopOffset ?? this.contentTopOffset,
+        coversContentViewport: request.coversContentViewport ?? false,
+      },
+      bounds.height
+    );
+    this.toolbarVisualHeight = validated.toolbarVisualHeight;
+    this.contentTopOffset = validated.contentTopOffset;
+    this.coversContentViewport = validated.coversContentViewport;
+    this.updateAllBounds();
+    return this.getLayoutState();
+  }
+
+  /**
+   * Legacy helper: adjusts layout while keeping overlays above contentTopOffset threshold separated.
    */
   public setToolbarHeight(height: number): void {
-    if (this.toolbarHeight === height) return;
-    this.toolbarHeight = height;
-    if (this.activeTabId) {
+    const bounds = this.window.getContentBounds();
+    const validated = validateLayoutRequest(height, bounds.height);
+    this.setLayout(validated);
+  }
+
+  private syncChildViewOrdering(): void {
+    const activeRecord = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+    const hideActiveWebView = Boolean(
+      this.coversContentViewport ||
+        (activeRecord && parseMuthuSearchUrl(activeRecord.url).isSearch)
+    );
+
+    for (const [id, view] of this.views.entries()) {
+      const shouldShow = id === this.activeTabId && !hideActiveWebView;
+      if (!shouldShow) {
+        try {
+          this.window.contentView.removeChildView(view);
+        } catch { /* View may already be removed */ }
+      }
+    }
+
+    if (!hideActiveWebView && this.activeTabId) {
       const activeView = this.views.get(this.activeTabId);
       if (isWebContentsAlive(activeView)) {
+        this.window.contentView.addChildView(activeView);
         this.updateViewBounds(activeView);
       }
+    }
+
+    if (this.toolbarView && isWebContentsAlive(this.toolbarView)) {
+      this.window.contentView.addChildView(this.toolbarView);
     }
   }
 
   /**
-   * Update the bounds of a single WebContentsView to fill below the toolbar.
+   * Update the bounds of a single WebContentsView to fill below contentTopOffset.
    */
   private updateViewBounds(view: WebContentsView): void {
     const bounds = this.window.getContentBounds();
+    const layout = this.getLayoutState();
     view.setBounds({
       x: 0,
-      y: this.toolbarHeight,
+      y: layout.contentTopOffset,
       width: bounds.width,
-      height: Math.max(0, bounds.height - this.toolbarHeight),
+      height: Math.max(0, bounds.height - layout.contentTopOffset),
     });
   }
 
   /**
-   * Recalculate bounds for all visible views (called on window resize).
+   * Recalculate bounds for toolbar overlay and ALL tab views (preserving expanded visual height).
    */
-  private updateAllBounds(): void {
+  public updateAllBounds(): void {
     const bounds = this.window.getContentBounds();
+    const layout = this.getLayoutState();
 
-    // Update toolbar view bounds
-    if (this.toolbarView) {
+    if (this.toolbarView && isWebContentsAlive(this.toolbarView)) {
       this.toolbarView.setBounds({
         x: 0,
         y: 0,
         width: bounds.width,
-        height: this.toolbarHeight,
+        height: layout.toolbarVisualHeight,
       });
     }
 
-    // Update only the active tab view
-    if (this.activeTabId) {
-      const activeView = this.views.get(this.activeTabId);
-      if (activeView) {
-        this.updateViewBounds(activeView);
+    for (const [, view] of this.views.entries()) {
+      if (isWebContentsAlive(view)) {
+        this.updateViewBounds(view);
       }
     }
+
+    this.syncChildViewOrdering();
   }
 
   // ─── Internal Helpers ───────────────────────────────────────────
@@ -679,23 +959,30 @@ export class TabManager {
     // Track URL changes (navigation)
     wc.on('did-navigate', (_event, url) => {
       const record = this.tabs.get(tabId);
-      if (record) {
-        const cleanUrl = isSpeedDialUrl(url) ? 'speeddial' : url;
-        record.url = cleanUrl;
-        if (cleanUrl !== 'speeddial') {
-          if (!record.historyEntries) record.historyEntries = [];
-          if (record.historyIndex < record.historyEntries.length - 1) {
-            record.historyEntries = record.historyEntries.slice(0, record.historyIndex + 1);
-          }
+      if (!record) return;
+      if (parseMuthuSearchUrl(record.url).isSearch) {
+        // Tab is displaying internal Muthu Search page; ignore background placeholder URL updates
+        return;
+      }
+      const isReplay = this.replayingHistoryTabs.delete(tabId);
+      const cleanUrl = isSpeedDialUrl(url) ? 'speeddial' : url;
+      record.url = cleanUrl;
+      if (!isReplay && cleanUrl !== 'speeddial') {
+        if (!record.historyEntries) record.historyEntries = [];
+        if (record.historyIndex < record.historyEntries.length - 1) {
+          record.historyEntries = record.historyEntries.slice(0, record.historyIndex + 1);
+        }
+        const top = record.historyEntries[record.historyIndex];
+        if (!top || top.url !== cleanUrl) {
           record.historyEntries.push({ url: cleanUrl, title: record.title || cleanUrl });
           record.historyIndex = record.historyEntries.length - 1;
         }
-        if (isSpeedDialUrl(url)) {
-          record.title = 'Speed Dial';
-        }
-        record.isLoading = false;
-        this.broadcastTabsUpdate();
       }
+      if (isSpeedDialUrl(url)) {
+        record.title = 'Speed Dial';
+      }
+      record.isLoading = false;
+      this.broadcastTabsUpdate();
     });
 
     wc.on('did-navigate', (_event, url) => {
@@ -706,7 +993,7 @@ export class TabManager {
 
     wc.on('did-navigate-in-page', (_event, url) => {
       const record = this.tabs.get(tabId);
-      if (record) {
+      if (record && !parseMuthuSearchUrl(record.url).isSearch) {
         record.url = isSpeedDialUrl(url) ? 'speeddial' : url;
         this.broadcastTabsUpdate();
       }
@@ -718,6 +1005,18 @@ export class TabManager {
       if (url.startsWith('muthu-action:') || url.startsWith('javascript:') || url.startsWith('vbscript:')) {
         event.preventDefault();
         console.warn(`[Security] Blocked untrusted webpage navigation scheme: ${url.split(':')[0]}:`);
+        return;
+      }
+
+      if (url.toLowerCase().startsWith('muthu://')) {
+        event.preventDefault();
+        const currentUrl = wc.getURL();
+        const parsedSearch = parseMuthuSearchUrl(url);
+        if (isSpeedDialUrl(currentUrl) && parsedSearch.isSearch) {
+          this.navigateTo(tabId, `muthu://search?q=${encodeURIComponent(parsedSearch.query)}`);
+        } else {
+          console.warn('[Security] Blocked muthu:// navigation from non-Speed-Dial origin.');
+        }
         return;
       }
 
@@ -733,7 +1032,7 @@ export class TabManager {
     // Ensure final redirected URL is reflected in tab state for trusted UI notices
     wc.on('did-finish-load', () => {
       const record = this.tabs.get(tabId);
-      if (record) {
+      if (record && !parseMuthuSearchUrl(record.url).isSearch) {
         const finalUrl = wc.getURL();
         if (finalUrl && finalUrl !== record.url && !isSpeedDialUrl(finalUrl)) {
           record.url = finalUrl;
@@ -814,11 +1113,13 @@ export class TabManager {
           { type: 'separator' }
         );
       } else if (params.selectionText) {
+        const engine = this.getSearchEngine();
+        const searchLabel = engine === 'muthu' ? 'Muthu Search' : engine.charAt(0).toUpperCase() + engine.slice(1);
         template.push(
           { role: 'copy' },
           {
-            label: `Search Google for "${params.selectionText.substring(0, 20)}..."`,
-            click: () => this.createTab(`https://www.google.com/search?q=${encodeURIComponent(params.selectionText)}`),
+            label: `Search ${searchLabel} for "${params.selectionText.substring(0, 20)}..."`,
+            click: () => this.createTab(buildSearchTargetUrl(params.selectionText, engine)),
           },
           { type: 'separator' }
         );
@@ -1031,8 +1332,12 @@ export class TabManager {
       let canGoForward = false;
       if (isAlive && view?.webContents?.navigationHistory) {
         try {
-          canGoBack = view.webContents.navigationHistory.canGoBack();
-          canGoForward = view.webContents.navigationHistory.canGoForward();
+          canGoBack =
+            (record.historyIndex > 0) ||
+            Boolean(view?.webContents?.navigationHistory?.canGoBack());
+          canGoForward =
+            (record.historyIndex >= 0 && record.historyIndex < (record.historyEntries?.length ?? 0) - 1) ||
+            Boolean(view?.webContents?.navigationHistory?.canGoForward());
         } catch { /* ignore */ }
       }
       result.push({
@@ -1045,6 +1350,7 @@ export class TabManager {
         canGoBack,
         canGoForward,
         isPrivate: record.isPrivate ?? false,
+        searchState: record.searchState ?? null,
       });
     }
     return result;

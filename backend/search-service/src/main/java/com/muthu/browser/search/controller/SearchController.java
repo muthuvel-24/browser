@@ -3,6 +3,7 @@ package com.muthu.browser.search.controller;
 import com.muthu.browser.search.dto.SearchResponseDto;
 import com.muthu.browser.search.repository.DocumentRepository;
 import com.muthu.browser.search.security.SafeUrlValidator;
+import com.muthu.browser.search.service.EmbeddingBackfillService;
 import com.muthu.browser.search.service.EmbeddingService;
 import com.muthu.browser.search.service.HybridSearchService;
 import com.muthu.browser.search.service.PoliteCrawlerService;
@@ -34,6 +35,7 @@ public class SearchController {
     private final PoliteCrawlerService crawlerService;
     private final SafeUrlValidator safeUrlValidator;
     private final EmbeddingService embeddingService;
+    private final EmbeddingBackfillService embeddingBackfillService;
     private final DocumentRepository documentRepository;
     private final DataSource dataSource;
 
@@ -46,23 +48,48 @@ public class SearchController {
                             SafeUrlValidator safeUrlValidator,
                             @Autowired(required = false) EmbeddingService embeddingService,
                             @Autowired(required = false) DocumentRepository documentRepository,
-                            @Autowired(required = false) DataSource dataSource) {
+                            @Autowired(required = false) DataSource dataSource,
+                            @Autowired(required = false) EmbeddingBackfillService embeddingBackfillService) {
         this.searchService = searchService;
         this.crawlerService = crawlerService;
         this.safeUrlValidator = safeUrlValidator;
         this.embeddingService = embeddingService;
         this.documentRepository = documentRepository;
         this.dataSource = dataSource;
+        this.embeddingBackfillService = embeddingBackfillService;
+    }
+
+    public SearchController(HybridSearchService searchService,
+                            PoliteCrawlerService crawlerService,
+                            SafeUrlValidator safeUrlValidator,
+                            EmbeddingService embeddingService,
+                            DocumentRepository documentRepository,
+                            DataSource dataSource) {
+        this(searchService, crawlerService, safeUrlValidator, embeddingService, documentRepository, dataSource, null);
     }
 
     public SearchController(HybridSearchService searchService,
                             PoliteCrawlerService crawlerService,
                             SafeUrlValidator safeUrlValidator) {
-        this(searchService, crawlerService, safeUrlValidator, null, null, null);
+        this(searchService, crawlerService, safeUrlValidator, null, null, null, null);
     }
 
     public void setCrawlerSecretKey(String crawlerSecretKey) {
         this.crawlerSecretKey = crawlerSecretKey;
+    }
+
+    private ResponseEntity<Map<String, Object>> authorizeAdminKey(String apiKey) {
+        if (crawlerSecretKey == null || crawlerSecretKey.isBlank()) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("status", "unconfigured", "message", "Crawler/Admin API secret is not configured"));
+        }
+        if (apiKey == null || apiKey.isBlank() || !MessageDigest.isEqual(
+                apiKey.getBytes(StandardCharsets.UTF_8),
+                crawlerSecretKey.getBytes(StandardCharsets.UTF_8))) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("status", "forbidden", "message", "Invalid or missing X-Crawler-Key header"));
+        }
+        return null;
     }
 
     @GetMapping("/search")
@@ -91,18 +118,11 @@ public class SearchController {
     public ResponseEntity<Map<String, String>> crawl(@RequestParam("url") String url,
                                                      @RequestParam(value = "depth", defaultValue = "1") int depth,
                                                      @RequestHeader(value = "X-Crawler-Key", required = false) String apiKey) {
-        // Fail closed if server crawler secret is missing/unconfigured (never use a hardcoded secret)
-        if (crawlerSecretKey == null || crawlerSecretKey.isBlank()) {
-            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-                    .body(Map.of("status", "unconfigured", "message", "Crawler API secret is not configured"));
-        }
-
-        // Constant-time authorization check for crawler trigger endpoint
-        if (apiKey == null || apiKey.isBlank() || !MessageDigest.isEqual(
-                apiKey.getBytes(StandardCharsets.UTF_8),
-                crawlerSecretKey.getBytes(StandardCharsets.UTF_8))) {
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
-                    .body(Map.of("status", "forbidden", "message", "Invalid or missing X-Crawler-Key header"));
+        ResponseEntity<Map<String, Object>> authError = authorizeAdminKey(apiKey);
+        if (authError != null) {
+            Map<String, String> errBody = new LinkedHashMap<>();
+            authError.getBody().forEach((k, v) -> errBody.put(k, String.valueOf(v)));
+            return ResponseEntity.status(authError.getStatusCode()).body(errBody);
         }
 
         if (depth < 0 || depth > 3) {
@@ -110,7 +130,6 @@ public class SearchController {
                     .body(Map.of("status", "rejected", "message", "Depth must be between 0 and 3"));
         }
 
-        // Validate URL upfront against SSRF without leaking internal error/network details
         try {
             safeUrlValidator.validateAndResolve(url);
         } catch (SecurityException e) {
@@ -127,6 +146,37 @@ public class SearchController {
         return ResponseEntity.ok(Map.of("status", "accepted", "message", "Polite crawl job initiated for " + url));
     }
 
+    @PostMapping("/admin/embeddings/backfill")
+    public ResponseEntity<Map<String, Object>> triggerBackfill(
+            @RequestParam(value = "batchSize", defaultValue = "25") int batchSize,
+            @RequestParam(value = "reset", defaultValue = "false") boolean resetCursor,
+            @RequestHeader(value = "X-Crawler-Key", required = false) String apiKey) {
+        ResponseEntity<Map<String, Object>> authError = authorizeAdminKey(apiKey);
+        if (authError != null) {
+            return authError;
+        }
+        if (embeddingBackfillService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("status", "unavailable", "message", "EmbeddingBackfillService is not configured"));
+        }
+        EmbeddingBackfillService.BackfillStatus result = embeddingBackfillService.runBackfill(batchSize, resetCursor);
+        return ResponseEntity.ok(result.toMap());
+    }
+
+    @GetMapping("/admin/embeddings/backfill/status")
+    public ResponseEntity<Map<String, Object>> backfillStatus(
+            @RequestHeader(value = "X-Crawler-Key", required = false) String apiKey) {
+        ResponseEntity<Map<String, Object>> authError = authorizeAdminKey(apiKey);
+        if (authError != null) {
+            return authError;
+        }
+        if (embeddingBackfillService == null) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("status", "unavailable", "message", "EmbeddingBackfillService is not configured"));
+        }
+        return ResponseEntity.ok(embeddingBackfillService.getStatus().toMap());
+    }
+
     @GetMapping("/health")
     public ResponseEntity<Map<String, Object>> health() {
         boolean dbConnected = false;
@@ -134,7 +184,13 @@ public class SearchController {
         boolean pgvectorPresent = false;
         long totalDocs = 0;
         long embeddedDocs = 0;
+        long pendingBackfill = 0;
         String dbError = null;
+
+        int configuredDims = embeddingService != null
+                ? embeddingService.getExpectedDimensions()
+                : EmbeddingService.CANONICAL_EMBEDDING_DIMENSIONS;
+        String configuredModel = embeddingService != null ? embeddingService.getModel() : "nomic-embed-text";
 
         if (dataSource != null) {
             try (Connection conn = dataSource.getConnection()) {
@@ -144,7 +200,7 @@ public class SearchController {
                          ResultSet rs = ps.executeQuery()) {
                         pgvectorPresent = rs.next();
                     } catch (Exception ignored) {
-                        // Non-PostgreSQL DB (e.g. H2 in unit tests) won't have pg_extension
+                        // Non-PostgreSQL DB (e.g. H2 in unit tests)
                     }
 
                     try (PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM documents");
@@ -159,7 +215,8 @@ public class SearchController {
 
                     if (schemaReady && documentRepository != null && pgvectorPresent) {
                         try {
-                            embeddedDocs = documentRepository.countEmbeddedDocuments();
+                            embeddedDocs = documentRepository.countMatchingEmbeddedDocuments(configuredModel, configuredDims);
+                            pendingBackfill = documentRepository.countPendingBackfill(configuredModel, configuredDims);
                         } catch (Exception ignored) {
                             embeddedDocs = 0;
                         }
@@ -174,21 +231,34 @@ public class SearchController {
 
         EmbeddingService.EmbeddingReadiness embeddingReadiness = embeddingService != null
                 ? embeddingService.checkReadiness()
-                : new EmbeddingService.EmbeddingReadiness(false, false, "none", "none", 384, "EmbeddingService not wired");
+                : new EmbeddingService.EmbeddingReadiness(
+                        false, false, false, configuredDims, null, false,
+                        "none", configuredModel, "EmbeddingService not wired");
+
+        Integer schemaVectorDims = embeddingBackfillService != null
+                ? embeddingBackfillService.querySchemaVectorDimensions()
+                : null;
+        boolean schemaDimensionAligned = schemaVectorDims == null || schemaVectorDims == embeddingReadiness.expectedDimensions();
 
         boolean keywordReady = dbConnected && schemaReady;
-        boolean vectorReady = keywordReady && pgvectorPresent && embeddingReadiness.isReady() && embeddedDocs > 0;
+        boolean vectorReady = keywordReady
+                && pgvectorPresent
+                && schemaDimensionAligned
+                && embeddingReadiness.isReady()
+                && embeddedDocs > 0;
         boolean hybridReady = keywordReady && vectorReady;
         String activeSearchMode = hybridReady ? "hybrid_rrf" : (keywordReady ? "keyword_only" : "unavailable");
-
         String overallStatus = !keywordReady ? "DOWN" : (hybridReady ? "UP" : "DEGRADED");
 
         Map<String, Object> dbHealth = new LinkedHashMap<>();
         dbHealth.put("connected", dbConnected);
         dbHealth.put("schemaReady", schemaReady);
         dbHealth.put("pgvectorExtensionPresent", pgvectorPresent);
+        dbHealth.put("schemaVectorDimensions", schemaVectorDims);
+        dbHealth.put("schemaDimensionAligned", schemaDimensionAligned);
         dbHealth.put("documentCount", totalDocs);
         dbHealth.put("embeddedDocumentCount", embeddedDocs);
+        dbHealth.put("pendingBackfillCount", pendingBackfill);
         if (dbError != null) {
             dbHealth.put("detail", dbError);
         }
@@ -196,7 +266,10 @@ public class SearchController {
         Map<String, Object> embeddingHealth = new LinkedHashMap<>();
         embeddingHealth.put("configured", embeddingReadiness.configured());
         embeddingHealth.put("reachable", embeddingReadiness.reachable());
-        embeddingHealth.put("ready", embeddingReadiness.isReady());
+        embeddingHealth.put("modelPresent", embeddingReadiness.modelPresent());
+        embeddingHealth.put("dimensionMatch", embeddingReadiness.dimensionMatch());
+        embeddingHealth.put("observedDimensions", embeddingReadiness.observedDimensions());
+        embeddingHealth.put("ready", embeddingReadiness.isReady() && schemaDimensionAligned);
         embeddingHealth.put("provider", embeddingReadiness.provider());
         embeddingHealth.put("model", embeddingReadiness.model());
         embeddingHealth.put("expectedDimensions", embeddingReadiness.expectedDimensions());
@@ -211,11 +284,13 @@ public class SearchController {
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("status", overallStatus);
-        body.put("service", "Muthu Search Backend");
+        body.put("service", "muthu-search-service");
         body.put("database", dbHealth);
-        body.put("embeddings", embeddingHealth);
+        body.put("embedding", embeddingHealth);
         body.put("search", searchHealth);
-        body.put("ssrfProtection", "active");
+        if (embeddingBackfillService != null) {
+            body.put("backfill", embeddingBackfillService.getStatus().toMap());
+        }
 
         HttpStatus httpStatus = keywordReady ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE;
         return ResponseEntity.status(httpStatus).body(body);

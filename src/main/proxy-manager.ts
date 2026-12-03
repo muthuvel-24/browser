@@ -17,6 +17,7 @@
  */
 
 import type { Session } from 'electron';
+import { isIpv4 } from './domain-utils';
 import type {
   VpnRegion,
   VpnStatus,
@@ -25,6 +26,111 @@ import type {
   ProxyProtocol,
   NetworkMode,
 } from './types';
+
+export interface ProxyProbeVerificationResult {
+  ok: boolean;
+  ip?: string;
+  country?: string;
+  city?: string;
+  reason?: string;
+}
+
+/**
+ * Validate strict IPv4 or RFC-compliant IPv6 literal without trusting external API strings blindly.
+ */
+export function isValidIpAddress(candidate: unknown): candidate is string {
+  if (typeof candidate !== 'string') return false;
+  const trimmed = candidate.trim().replace(/^\[|\]$/g, '');
+  if (!trimmed || trimmed.length > 64) return false;
+  if (isIpv4(trimmed)) return true;
+  if (!trimmed.includes(':')) return false;
+  try {
+    const parsed = new URL(`http://[${trimmed}]`);
+    return parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Strictly validate an HTTP probe response before declaring proxy/VPN connectivity verified:
+ * - Requires HTTP 2xx status (rejects 400, 401, 403, 404, 407, 5xx, etc.)
+ * - Requires valid JSON object payload without error indicators
+ * - Requires non-empty valid IPv4/IPv6 `ip` field
+ */
+export async function verifyProxyProbeResponse(
+  res: Response | null | undefined
+): Promise<ProxyProbeVerificationResult> {
+  if (!res) {
+    return { ok: false, reason: 'no response returned from verification endpoint' };
+  }
+
+  if (typeof res.status !== 'number' || res.status < 200 || res.status >= 300) {
+    return {
+      ok: false,
+      reason: `verification endpoint returned HTTP ${String((res as { status?: unknown }).status ?? 'unknown')}`,
+    };
+  }
+
+  let parsed: unknown;
+  if (typeof res.text === 'function') {
+    let rawText = '';
+    try {
+      rawText = await res.text();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'unreadable response body';
+      return { ok: false, reason: `failed to read verification response (${msg})` };
+    }
+
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      return { ok: false, reason: 'verification response was not valid JSON' };
+    }
+  } else if (typeof res.json === 'function') {
+    try {
+      parsed = await res.json();
+    } catch {
+      return { ok: false, reason: 'verification response was not valid JSON' };
+    }
+  } else {
+    return { ok: false, reason: 'verification response body reader unavailable' };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, reason: 'verification JSON payload was not an object' };
+  }
+
+  const record = parsed as Record<string, unknown>;
+  if (
+    record.error !== undefined &&
+    record.error !== null &&
+    record.error !== false &&
+    record.error !== ''
+  ) {
+    return { ok: false, reason: 'verification endpoint reported an error payload' };
+  }
+  if (record.ok === false || record.success === false) {
+    return { ok: false, reason: 'verification endpoint reported ok=false' };
+  }
+
+  const rawIp = typeof record.ip === 'string' ? record.ip.trim() : '';
+  if (!isValidIpAddress(rawIp)) {
+    return {
+      ok: false,
+      reason: rawIp
+        ? 'verification response contained an invalid IP address'
+        : 'verification response missing valid ip field',
+    };
+  }
+
+  return {
+    ok: true,
+    ip: rawIp,
+    country: typeof record.country === 'string' ? record.country : undefined,
+    city: typeof record.city === 'string' ? record.city : undefined,
+  };
+}
 
 const REGIONS: VpnRegion[] = ['US', 'EU', 'Asia'];
 
@@ -273,15 +379,16 @@ export class ProxyManager {
         signal: AbortSignal.timeout(probeTimeoutMs),
       });
 
-      if (!probeRes || probeRes.status >= 500) {
+      const probeCheck = await verifyProxyProbeResponse(probeRes);
+      if (!probeCheck.ok) {
         this.verified = false;
-        this.message = `${describeProxyProtocol(endpoint.protocol)} returned HTTP ${probeRes?.status ?? 'error'} during reachability check. Traffic remains fail-closed (no direct fallback).`;
+        this.message = `${describeProxyProtocol(endpoint.protocol)} verification failed (${probeCheck.reason ?? 'invalid probe response'}). Traffic remains fail-closed (no direct fallback).`;
         this.setConnectionState('error');
         return this.getStatus();
       }
 
       this.verified = true;
-      this.message = `${describeProxyProtocol(endpoint.protocol)} verified via managed session.`;
+      this.message = `${describeProxyProtocol(endpoint.protocol)} verified via managed session (egress IP ${probeCheck.ip}).`;
       this.setConnectionState('connected');
       console.log(`[Proxy] Verified ${endpoint.protocol.toUpperCase()} proxy via managed session: ${proxyRule}`);
       return this.getStatus();
@@ -365,10 +472,11 @@ export class ProxyManager {
       };
     }
 
+    let failureDetail = 'response validation failed';
     try {
       const res = await activeSession.fetch(targetUrl, { signal: AbortSignal.timeout(5000) });
-      if (res.ok) {
-        const data = (await res.json()) as { ip?: string };
+      const verification = await verifyProxyProbeResponse(res);
+      if (verification.ok && verification.ip) {
         let statusText = 'Direct connection (No Proxy/VPN)';
         if (this.enabled) {
           this.verified = true;
@@ -382,29 +490,33 @@ export class ProxyManager {
           } else {
             statusText = `HTTP Proxy Route (${endpointLabel} — unencrypted proxy hop)`;
           }
+          this.message = statusText;
         }
         return {
-          ip: data.ip || 'Verified',
+          ip: verification.ip,
           status: statusText,
           mode,
           encrypted: this.enabled && isProxyTransportEncrypted,
           proxyTransportEncrypted: this.enabled && isProxyTransportEncrypted,
           destinationTls: isDestinationTls,
+          country: verification.country,
+          city: verification.city,
         };
       }
-    } catch {
-      // Handled fail-closed below
+      failureDetail = verification.reason ?? failureDetail;
+    } catch (err) {
+      failureDetail = err instanceof Error ? err.message : 'connection failed';
     }
 
     if (this.enabled) {
       this.verified = false;
       let failedStatus: string;
       if (protocol === 'socks5') {
-        failedStatus = `SOCKS5 Proxy (${endpointLabel}) — Connection Failed (fail-closed, no direct fallback)`;
+        failedStatus = `SOCKS5 Proxy (${endpointLabel}) — Verification Failed: ${failureDetail} (fail-closed, no direct fallback)`;
       } else if (protocol === 'https') {
-        failedStatus = `HTTPS Proxy (${endpointLabel}) — Connection Failed (fail-closed, no direct fallback)`;
+        failedStatus = `HTTPS Proxy (${endpointLabel}) — Verification Failed: ${failureDetail} (fail-closed, no direct fallback)`;
       } else {
-        failedStatus = `HTTP Proxy (${endpointLabel}) — Connection Failed (fail-closed, no direct fallback)`;
+        failedStatus = `HTTP Proxy (${endpointLabel}) — Verification Failed: ${failureDetail} (fail-closed, no direct fallback)`;
       }
       this.message = failedStatus;
       this.setConnectionState('error');
@@ -421,7 +533,7 @@ export class ProxyManager {
 
     return {
       ip: 'Check Failed',
-      status: 'Direct connection check failed',
+      status: `Direct connection check failed (${failureDetail})`,
       mode: 'direct',
       encrypted: false,
       proxyTransportEncrypted: false,

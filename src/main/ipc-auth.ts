@@ -114,7 +114,7 @@ export function validateSettingValue<K extends keyof BrowserSettings>(
 
   if (typeof defaultVal === 'string') {
     if (typeof value !== 'string') return false;
-    if (key === 'searchEngine') return ['google', 'bing', 'duckduckgo', 'yahoo'].includes(value);
+    if (key === 'searchEngine') return ['muthu', 'google', 'bing', 'duckduckgo', 'yahoo'].includes(value);
     if (key === 'theme') return ['dark', 'light', 'system'].includes(value);
     if (key === 'fontSize') return ['small', 'medium', 'large'].includes(value);
     if (key === 'startupBehavior') return ['newTab', 'lastSession', 'homepage'].includes(value);
@@ -125,16 +125,68 @@ export function validateSettingValue<K extends keyof BrowserSettings>(
   return false;
 }
 
+export const DEFAULT_CHROME_TOP_OFFSET = 110;
+export const MAX_DOCKED_CONTENT_TOP_OFFSET = 220;
+
 /**
  * Clamps toolbar resize requests between the min toolbar height and the host window content bounds.
  */
 export function clampToolbarHeight(height: unknown, maxWindowHeight: number): number {
-  const minHeight = 110;
+  const minHeight = DEFAULT_CHROME_TOP_OFFSET;
   if (typeof height !== 'number' || !Number.isFinite(height)) {
     return minHeight;
   }
   const maxHeight = Math.max(minHeight, Math.floor(maxWindowHeight));
   return Math.min(Math.max(Math.floor(height), minHeight), maxHeight);
+}
+
+/**
+ * Validates and clamps separate visual-overlay height and docked content-top offset.
+ * Prevents overlay popups/modals/menus from either shrinking the webpage content bounds or
+ * being cropped by a docked content-offset reset.
+ */
+export function validateLayoutRequest(
+  payload: unknown,
+  maxWindowHeight: number
+): {
+  toolbarVisualHeight: number;
+  contentTopOffset: number;
+  coversContentViewport: boolean;
+} {
+  const safeWindowHeight =
+    typeof maxWindowHeight === 'number' && Number.isFinite(maxWindowHeight) && maxWindowHeight > 0
+      ? Math.floor(maxWindowHeight)
+      : 800;
+
+  if (typeof payload === 'number') {
+    const visual = clampToolbarHeight(payload, safeWindowHeight);
+    return {
+      toolbarVisualHeight: visual,
+      contentTopOffset:
+        visual <= MAX_DOCKED_CONTENT_TOP_OFFSET ? visual : DEFAULT_CHROME_TOP_OFFSET,
+      coversContentViewport: false,
+    };
+  }
+
+  const record = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
+  const coversContentViewport = Boolean(record.coversContentViewport);
+  const requestedOffsetRaw =
+    typeof record.contentTopOffset === 'number' && Number.isFinite(record.contentTopOffset)
+      ? Math.floor(record.contentTopOffset)
+      : DEFAULT_CHROME_TOP_OFFSET;
+  const maxOffset = Math.min(MAX_DOCKED_CONTENT_TOP_OFFSET, Math.max(DEFAULT_CHROME_TOP_OFFSET, safeWindowHeight));
+  const contentTopOffset = Math.min(Math.max(requestedOffsetRaw, DEFAULT_CHROME_TOP_OFFSET), maxOffset);
+
+  const requestedVisual = coversContentViewport
+    ? safeWindowHeight
+    : clampToolbarHeight(record.toolbarVisualHeight, safeWindowHeight);
+  const toolbarVisualHeight = Math.max(requestedVisual, contentTopOffset);
+
+  return {
+    toolbarVisualHeight,
+    contentTopOffset,
+    coversContentViewport,
+  };
 }
 
 export const VALID_PERMISSIONS = new Set([

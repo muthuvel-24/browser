@@ -212,9 +212,22 @@ public class PoliteCrawlerService {
             DocumentEntity entity = new DocumentEntity(docId, targetUrl, title, snippet, bodyText, domain);
             documentRepository.save(entity);
             if (embeddingService != null) {
-                Optional<float[]> vecOpt = embeddingService.generateEmbedding(title + "\n" + bodyText);
-                if (vecOpt.isPresent()) {
-                    documentRepository.updateEmbedding(docId, EmbeddingService.toPgVectorLiteral(vecOpt.get()));
+                EmbeddingService.EmbeddingProbeOutcome outcome =
+                        embeddingService.probeEmbedding(title + "\n" + bodyText);
+                if (outcome.vector().isPresent()) {
+                    documentRepository.updateEmbeddingMetadata(
+                            docId,
+                            EmbeddingService.toPgVectorLiteral(outcome.vector().get()),
+                            embeddingService.getModel(),
+                            embeddingService.getExpectedDimensions()
+                    );
+                } else if (outcome.errorDetail() != null) {
+                    documentRepository.markEmbeddingFailed(
+                            docId,
+                            embeddingService.getModel(),
+                            embeddingService.getExpectedDimensions(),
+                            outcome.errorDetail()
+                    );
                 }
             }
             log.info("Indexed document: [{}] - {}", docId, title);

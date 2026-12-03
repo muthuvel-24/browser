@@ -5,6 +5,10 @@
  * and tracking parameter stripping for privacy.
  */
 
+import { SEARCH_ENGINE_URLS, type SearchEngine } from './settings-types';
+
+export const INTERNAL_SEARCH_URL_PREFIX = 'muthu://search?q=';
+
 // ─── Tracking Parameters ────────────────────────────────────────
 
 /** Set of known tracking query parameter prefixes/names */
@@ -134,8 +138,38 @@ export function isAuthOrPopup(url: string, features?: string): boolean {
 /** Pattern to detect if input looks like a URL with domain extension */
 const URL_PATTERN = /^[\w-]+(\.[\w-]+)+(:\d+)?(\/\S*)?$/;
 
-/** Default search engine template */
-const SEARCH_ENGINE_URL = 'https://www.google.com/search?q=';
+/** Default search engine key */
+export const DEFAULT_SEARCH_ENGINE: SearchEngine = 'muthu';
+
+/**
+ * Parse internal `muthu://search?q=...` URLs cleanly.
+ */
+export function parseMuthuSearchUrl(rawUrl: string): { isSearch: boolean; query: string } {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim().toLowerCase().startsWith('muthu://search')) {
+    return { isSearch: false, query: '' };
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'muthu:' || parsed.hostname.toLowerCase() !== 'search') {
+      return { isSearch: false, query: '' };
+    }
+    const query = (parsed.searchParams.get('q') ?? '').trim();
+    return { isSearch: true, query };
+  } catch {
+    return { isSearch: false, query: '' };
+  }
+}
+
+/**
+ * Build the destination URL for a search query according to the active SearchEngine setting.
+ */
+export function buildSearchTargetUrl(query: string, searchEngine: SearchEngine = DEFAULT_SEARCH_ENGINE): string {
+  const safeEngine: SearchEngine = Object.prototype.hasOwnProperty.call(SEARCH_ENGINE_URLS, searchEngine)
+    ? searchEngine
+    : DEFAULT_SEARCH_ENGINE;
+  const template = SEARCH_ENGINE_URLS[safeEngine] || INTERNAL_SEARCH_URL_PREFIX;
+  return `${template}${encodeURIComponent(query)}`;
+}
 
 /** Explicit domain mappings for popular keywords */
 const KEYWORD_DOMAINS: Record<string, string> = {
@@ -175,7 +209,11 @@ const ALLOWED_SCHEMES = new Set(['http:', 'https:', 'about:', 'data:']);
 export function isAllowedScheme(urlString: string): boolean {
   try {
     const parsed = new URL(urlString);
-    return ALLOWED_SCHEMES.has(parsed.protocol.toLowerCase());
+    const proto = parsed.protocol.toLowerCase();
+    if (proto === 'muthu:') {
+      return parsed.hostname.toLowerCase() === 'search';
+    }
+    return ALLOWED_SCHEMES.has(proto);
   } catch {
     // If not a valid URL structure yet, check raw prefix
     const lower = urlString.trim().toLowerCase();
@@ -187,27 +225,36 @@ export function isAllowedScheme(urlString: string): boolean {
 }
 
 /**
- * Normalizes user input from the address bar into a valid URL.
+ * Normalizes user input from the address bar into a valid destination URL or internal `muthu://search` route.
  *
  * - Enforces strict URI scheme safety (blocks javascript:, vbscript:)
- * - Handles explicit protocols (https://, http://)
+ * - Handles explicit protocols (https://, http://, approved muthu://search)
  * - Resolves direct brand keywords (e.g., "amazon" → "https://www.amazon.com")
- * - Handles bare domains (e.g., "amazon.in", "github.com")
- * - Inputs with spaces or unmapped single words are treated as Google searches
- *
- * @param input - Raw address bar input
- * @returns A fully-qualified URL
+ * - Handles bare domains (e.g., "amazon.in", "github.com") and localhost
+ * - Routes search queries to the configured search engine (`muthu` backend search by default)
  */
-export function normalizeUrl(input: string): string {
+export function resolveNavigationTarget(
+  input: string,
+  searchEngine: SearchEngine = DEFAULT_SEARCH_ENGINE
+): string {
   const trimmed = input.trim();
   if (!trimmed) return 'about:blank';
 
   const lower = trimmed.toLowerCase();
 
-  // Block dangerous schemes (e.g., javascript:alert(1), vbscript:)
-  if (lower.startsWith('javascript:') || lower.startsWith('vbscript:')) {
+  // Block dangerous schemes (e.g., javascript:alert(1), vbscript:, file:)
+  if (lower.startsWith('javascript:') || lower.startsWith('vbscript:') || lower.startsWith('file:')) {
     console.warn(`[Security] Blocked execution of dangerous scheme: ${trimmed}`);
-    return `${SEARCH_ENGINE_URL}${encodeURIComponent(trimmed)}`;
+    return buildSearchTargetUrl(trimmed, searchEngine);
+  }
+
+  // 0. Internal Muthu Search route (`muthu://search?q=...`)
+  if (lower.startsWith('muthu://')) {
+    const parsedSearch = parseMuthuSearchUrl(trimmed);
+    if (parsedSearch.isSearch) {
+      return `${INTERNAL_SEARCH_URL_PREFIX}${encodeURIComponent(parsedSearch.query)}`;
+    }
+    return 'about:blank';
   }
 
   // 1. Explicit keyword match (e.g., "amazon", "claude")
@@ -225,15 +272,18 @@ export function normalizeUrl(input: string): string {
     return `https://${trimmed}`;
   }
 
-  // 4. Localhost with optional port
-  if (/^localhost(:\d+)?(\/\S*)?$/i.test(trimmed)) {
+  // 4. Localhost or explicit IPv4 host with optional port
+  if (/^localhost(:\d+)?(\/\S*)?$/i.test(trimmed) || /^\d{1,3}(?:\.\d{1,3}){3}(:\d+)?(\/\S*)?$/.test(trimmed)) {
     return `http://${trimmed}`;
   }
 
-  // 5. Single-word with no spaces → search Google (NOT https://www.[word].com)
-  //    This prevents "weather", "cats", "news" from navigating to random .com domains.
-  //    Only explicit KEYWORD_DOMAINS above handles brand shortcuts.
+  // 5. Treat search terms & multi-word queries via configured search provider (`muthu` by default)
+  return buildSearchTargetUrl(trimmed, searchEngine);
+}
 
-  // 6. Treat everything else as a Google Search query
-  return `${SEARCH_ENGINE_URL}${encodeURIComponent(trimmed)}`;
+export function normalizeUrl(
+  input: string,
+  searchEngine: SearchEngine = DEFAULT_SEARCH_ENGINE
+): string {
+  return resolveNavigationTarget(input, searchEngine);
 }
