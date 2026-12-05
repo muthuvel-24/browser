@@ -58,6 +58,7 @@ import fs from 'fs';
 import http from 'http';
 import crypto from 'crypto';
 import child_process from 'child_process';
+import { EventEmitter } from 'events';
 
 async function runAllTests(): Promise<void> {
   let passed = 0;
@@ -1282,10 +1283,292 @@ async function runAllTests(): Promise<void> {
   assert(!/mainWindow\.on\('resize'[\s\S]{0,120}height:\s*110/.test(mainTsSrc),
     '[Issue 6] main.ts resize handler never resets expanded toolbar height back to hardcoded 110');
 
+  // ─── 16. VPN Disconnect Verification & Active-Tunnel Profile Locking ───────
+  console.log('\n--- 16. VPN Disconnect Verification & Active-Tunnel Profile Locking ---');
+  const vpnBugRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'muthu-vpn-fixes-'));
+  try {
+    const fakeBin = path.join(vpnBugRoot, 'bin');
+    const storeDir = path.join(vpnBugRoot, 'profiles');
+    const dropConfDir = path.join(vpnBugRoot, 'drop');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.mkdirSync(dropConfDir, { recursive: true });
+    fs.writeFileSync(path.join(fakeBin, process.platform === 'win32' ? 'wireguard.exe' : 'wireguard'), 'stub');
+    fs.writeFileSync(path.join(fakeBin, process.platform === 'win32' ? 'wg.exe' : 'wg'), 'stub');
+    fs.writeFileSync(path.join(fakeBin, process.platform === 'win32' ? 'openvpn.exe' : 'openvpn'), 'stub');
+
+    const confAlphaPath = path.join(dropConfDir, 'alpha-office.conf');
+    const confBetaPath = path.join(dropConfDir, 'beta-home.conf');
+    const confGammaPath = path.join(dropConfDir, 'gamma-lab.conf');
+    const ovpnDummyPath = path.join(dropConfDir, 'corp.ovpn');
+    fs.writeFileSync(confAlphaPath, validConf.replace('198.51.100.99:51820', '198.51.100.11:51820'), 'utf8');
+    fs.writeFileSync(confBetaPath, validConf.replace('198.51.100.99:51820', '198.51.100.22:51820'), 'utf8');
+    fs.writeFileSync(confGammaPath, validConf.replace('198.51.100.99:51820', '198.51.100.33:51820'), 'utf8');
+    fs.writeFileSync(ovpnDummyPath, 'client\ndev tun\nproto udp\nremote 198.51.100.44 1194\n', 'utf8');
+
+    let activeSvc = '';
+    let svcStateCode: 'running' | 'stopped' | 'missing' = 'missing';
+    let refuseUninstallRunning = false;
+    let leaveStoppedNotUninstalled = false;
+    let denyElevationOnUninstall = false;
+    const wgExecLog: string[] = [];
+
+    const wgCtrl = new VpnController({
+      profilesDir: storeDir,
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 600,
+      serviceTimeoutMs: 600,
+      stopTimeoutMs: 250,
+      connectivityChecker: async () => ({ ok: true, detail: 'Egress 198.51.100.11' }),
+      execCommand: async (file, args) => {
+        wgExecLog.push(`${path.basename(file)} ${args.join(' ')}`);
+        if (args[0] === '/installtunnelservice') {
+          activeSvc = `WireGuardTunnel$${path.basename(args[1], '.conf')}`;
+          svcStateCode = 'running';
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (args[0] === '/uninstalltunnelservice') {
+          if (denyElevationOnUninstall) {
+            return { code: 5, stdout: '', stderr: 'Access is denied.' };
+          }
+          if (refuseUninstallRunning) {
+            return { code: 0, stdout: '', stderr: '' };
+          }
+          if (leaveStoppedNotUninstalled) {
+            svcStateCode = 'stopped';
+            return { code: 0, stdout: '', stderr: '' };
+          }
+          if (activeSvc === `WireGuardTunnel$${args[1]}`) {
+            activeSvc = '';
+            svcStateCode = 'missing';
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if ((file.endsWith('sc.exe') || file.endsWith('sc')) && args[0] === 'query') {
+          if (!activeSvc || args[1] !== activeSvc || svcStateCode === 'missing') {
+            return { code: 1060, stdout: 'The specified service does not exist as an installed service.', stderr: '' };
+          }
+          return svcStateCode === 'running'
+            ? { code: 0, stdout: 'STATE              : 4  RUNNING', stderr: '' }
+            : { code: 0, stdout: 'STATE              : 1  STOPPED', stderr: '' };
+        }
+        if ((file.endsWith('sc.exe') || file.endsWith('sc')) && (args[0] === 'stop' || args[0] === 'delete')) {
+          if (denyElevationOnUninstall) {
+            return { code: 5, stdout: '', stderr: 'Access is denied.' };
+          }
+          if (refuseUninstallRunning) {
+            return { code: 1, stdout: '', stderr: 'Service refused stop control.' };
+          }
+          if (leaveStoppedNotUninstalled) {
+            svcStateCode = 'stopped';
+            return { code: 5, stdout: '', stderr: 'DeleteService denied; service stopped only.' };
+          }
+          if (args[0] === 'delete') {
+            activeSvc = '';
+            svcStateCode = 'missing';
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (file.includes('wg')) {
+          return {
+            code: 0,
+            stdout: `iface\n${validPublicKey}\t(none)\t198.51.100.11:51820\t0.0.0.0/0\t1730000000\t1024\t512\t25`,
+            stderr: '',
+          };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    });
+
+    const impAlpha = wgCtrl.importProfile(confAlphaPath);
+    const impBeta = wgCtrl.importProfile(confBetaPath);
+
+    // 3A: Switching profiles while disconnected succeeds
+    const switchedWhileOff = wgCtrl.setActiveProfile(impBeta.profile.id);
+    assert(switchedWhileOff.activeProfileId === impBeta.profile.id,
+      '[Defect 3] Switching active profile while disconnected succeeds');
+    wgCtrl.setActiveProfile(impAlpha.profile.id);
+
+    // Connect Alpha
+    const statesObserved: string[] = [];
+    wgCtrl.on('status-changed', (s) => statesObserved.push(s.state));
+    const connAlpha = await wgCtrl.connectVpn('us-east', { profileId: impAlpha.profile.id });
+    assert(connAlpha.state === 'connected' && connAlpha.verified === true && wgCtrl.hasActiveTunnelSession(),
+      '[Defect 2/3] Alpha WireGuard tunnel connected and marked active');
+
+    // 3B: Attempting to switch profile while connected is blocked cleanly
+    let switchBlockedErr = '';
+    try {
+      wgCtrl.setActiveProfile(impBeta.profile.id);
+    } catch (err: any) {
+      switchBlockedErr = String(err?.message || err);
+    }
+    assert(switchBlockedErr.toLowerCase().includes('disconnect') && wgCtrl.getStatus().selectedProfile?.id === impAlpha.profile.id,
+      '[Defect 3] Rejects profile switching while connected and keeps active connected profile');
+    assert(wgCtrl.getVpnStatus('US').selectedProfile?.id === impAlpha.profile.id,
+      '[Defect 3] getVpnStatus().selectedProfile remains pinned to connected profile');
+
+    // 3C: Importing a new profile while connected does NOT hijack active connected profile
+    const impGammaConnected = wgCtrl.importProfile(confGammaPath);
+    assert(impGammaConnected.activeSwitchBlocked === true && impGammaConnected.activeProfileId === impAlpha.profile.id,
+      '[Defect 3] Importing a new profile while connected flags activeSwitchBlocked and retains connected profile');
+    assert(wgCtrl.getStatus().selectedProfile?.id === impAlpha.profile.id,
+      '[Defect 3] Live status stays synced with running tunnel profile after import');
+
+    // Overwriting exact active connected .conf while running is rejected
+    let overwriteBlocked = false;
+    try {
+      wgCtrl.importProfile(confAlphaPath);
+    } catch {
+      overwriteBlocked = true;
+    }
+    assert(overwriteBlocked, '[Defect 3] Overwriting active connected profile file is refused cleanly');
+
+    // Removing INACTIVE profile while connected succeeds without disturbing running tunnel
+    const afterRemoveInactive = await wgCtrl.removeProfile(impGammaConnected.profile.id);
+    assert(!afterRemoveInactive.profiles.some((p) => p.id === impGammaConnected.profile.id) &&
+           wgCtrl.getStatus().state === 'connected' &&
+           wgCtrl.getStatus().selectedProfile?.id === impAlpha.profile.id,
+      '[Defect 3] Removing inactive profile while connected succeeds cleanly without touching active tunnel');
+
+    // 2B: Disconnect failure (service refuses to stop -> stays RUNNING) MUST NOT fake direct/disconnected
+    refuseUninstallRunning = true;
+    const failedDisc = await wgCtrl.disconnectVpn();
+    assert(statesObserved.includes('disconnecting'), '[Defect 2] Emits honest disconnecting state before verification');
+    assert(failedDisc.mode === 'vpn' && failedDisc.state === 'error' && failedDisc.verified === false,
+      '[Defect 2] Running service after uninstall attempt NEVER transitions to disconnected or direct');
+    assert(failedDisc.serviceRunning === true && failedDisc.serviceInstalled === true && failedDisc.serviceState === 'running',
+      '[Defect 2] Preserves accurate running/installed SCM flags when service refuses stop');
+    assert(failedDisc.selectedProfile?.id === impAlpha.profile.id && failedDisc.tunnelInfo.serviceName === `WireGuardTunnel$${impAlpha.profile.serviceBase}`,
+      '[Defect 2] Preserves active tunnel and service metadata on disconnect failure');
+    assert(wgCtrl.hasActiveTunnelSession() === true, '[Defect 2/3] Active tunnel lock stays engaged while service is running');
+
+    // setDirect() also refuses to fake direct mode when uninstall fails
+    const failedDirect = await wgCtrl.setDirect();
+    assert(failedDirect.mode === 'vpn' && failedDirect.state === 'error' && failedDirect.serviceRunning === true,
+      '[Defect 2] setDirect() refuses to report direct mode while VPN service remains running');
+
+    // Trying to remove active profile while disconnect fails MUST NOT delete .conf or profile entry
+    const managedAlphaConf = path.join(storeDir, `${impAlpha.profile.serviceBase}.conf`);
+    let activeRemoveBlocked = false;
+    try {
+      await wgCtrl.removeProfile(impAlpha.profile.id);
+    } catch {
+      activeRemoveBlocked = true;
+    }
+    assert(activeRemoveBlocked && fs.existsSync(managedAlphaConf) && wgCtrl.listProfiles().profiles.some((p) => p.id === impAlpha.profile.id),
+      '[Defect 3] Refuses to delete active profile or .conf file when tunnel disconnect fails');
+
+    // 2D: UAC Elevation failure during disconnect sets requiresElevation and retains error/vpn
+    denyElevationOnUninstall = true;
+    const elevDisc = await wgCtrl.disconnectVpn();
+    assert(elevDisc.requiresElevation === true && elevDisc.state === 'error' && elevDisc.mode === 'vpn',
+      '[Defect 2] Admin permission failure during disconnect sets requiresElevation and never fakes disconnected');
+    denyElevationOnUninstall = false;
+
+    // 2C: Service stopped cleanly (STATE 1) but NOT uninstalled (installed === true) still stays error (never disconnected)
+    refuseUninstallRunning = false;
+    leaveStoppedNotUninstalled = true;
+    const stoppedOnlyDisc = await wgCtrl.disconnectVpn();
+    assert(stoppedOnlyDisc.mode === 'vpn' && stoppedOnlyDisc.state === 'error' &&
+           stoppedOnlyDisc.serviceInstalled === true && stoppedOnlyDisc.serviceRunning === false &&
+           stoppedOnlyDisc.serviceState === 'stopped',
+      '[Defect 2] Stopped-but-still-installed service stays in error state with serviceInstalled=true');
+    leaveStoppedNotUninstalled = false;
+
+    // 2A & 2E: Retry disconnect when clean succeeds, switches to direct, unlocks profile switching, and repeats idempotently
+    const okDisc = await wgCtrl.disconnectVpn();
+    assert(okDisc.mode === 'direct' && okDisc.state === 'disconnected' &&
+           okDisc.serviceInstalled === false && okDisc.serviceRunning === false &&
+           !wgCtrl.hasActiveTunnelSession(),
+      '[Defect 2] Clean WireGuard service uninstall transitions honestly to direct/disconnected');
+
+    const logLenBeforeIdempotent = wgExecLog.length;
+    const repeatDisc = await wgCtrl.disconnectVpn();
+    assert(repeatDisc.mode === 'direct' && repeatDisc.state === 'disconnected' && wgExecLog.length === logLenBeforeIdempotent,
+      '[Defect 2] Repeated disconnect while already disconnected is clean no-op without spurious commands');
+
+    // 3E: Profile switching after clean disconnect succeeds and launches new profile service
+    const postDiscSwitch = wgCtrl.setActiveProfile(impBeta.profile.id);
+    assert(postDiscSwitch.activeProfileId === impBeta.profile.id,
+      '[Defect 3] Profile switching succeeds cleanly after verified tunnel disconnect');
+    const connBeta = await wgCtrl.connectVpn('eu-central', { profileId: impBeta.profile.id });
+    assert(connBeta.state === 'connected' && connBeta.tunnelInfo.serviceName === `WireGuardTunnel$${impBeta.profile.serviceBase}`,
+      '[Defect 3] Newly switched profile starts its exact WireGuard service after disconnect');
+
+    // Cleanly remove active beta -> tears down service then promotes remaining alpha
+    const removedActiveBeta = await wgCtrl.removeProfile(impBeta.profile.id);
+    assert(removedActiveBeta.activeProfileId === impAlpha.profile.id && activeSvc === '' && !wgCtrl.hasActiveTunnelSession(),
+      '[Defect 3] Removing active profile disconnects verified service before deleting config and promoting remaining profile');
+
+    // 2F: OpenVPN real child process termination + stubborn non-exiting process error reporting
+    const ovpnCtrlReal = new VpnController({
+      profilesDir: path.join(vpnBugRoot, 'ovpn-real-profiles'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 2000,
+      stopTimeoutMs: 1500,
+      spawnProcess: (_bin, _args, opts) =>
+        child_process.spawn(
+          process.execPath,
+          ['-e', "console.log('Initialization Sequence Completed'); setInterval(() => {}, 1000);"],
+          opts
+        ),
+    });
+    const ovpnConnected = await ovpnCtrlReal.connectVpn('us-east', { protocol: 'openvpn', configPath: ovpnDummyPath });
+    assert(ovpnConnected.state === 'connected' && ovpnConnected.tunnelInfo.protocol === 'openvpn' && ovpnConnected.serviceRunning === true,
+      '[Defect 2] Real OpenVPN child process connects cleanly on initialization log');
+    const ovpnDisconnected = await ovpnCtrlReal.disconnectVpn();
+    assert(ovpnDisconnected.mode === 'direct' && ovpnDisconnected.state === 'disconnected' && ovpnDisconnected.serviceRunning === false,
+      '[Defect 2] OpenVPN disconnect awaits real child exit before reporting direct/disconnected');
+
+    const stubbornChild = new EventEmitter() as unknown as child_process.ChildProcess;
+    (stubbornChild as any).pid = 99999;
+    (stubbornChild as any).exitCode = null;
+    (stubbornChild as any).signalCode = null;
+    (stubbornChild as any).killed = false;
+    (stubbornChild as any).stdout = new EventEmitter();
+    (stubbornChild as any).stderr = new EventEmitter();
+    (stubbornChild as any).kill = () => false;
+
+    const ovpnCtrlStubborn = new VpnController({
+      profilesDir: path.join(vpnBugRoot, 'ovpn-stubborn-profiles'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 500,
+      stopTimeoutMs: 120,
+      spawnProcess: () => {
+        setTimeout(() => {
+          ((stubbornChild as any).stdout as EventEmitter).emit('data', Buffer.from('Initialization Sequence Completed\n'));
+        }, 15);
+        return stubbornChild;
+      },
+    });
+    const stubbornConn = await ovpnCtrlStubborn.connectVpn('us-east', { protocol: 'openvpn', configPath: ovpnDummyPath });
+    assert(stubbornConn.state === 'connected', '[Defect 2] Stubborn OpenVPN fixture enters connected state');
+    const stubbornDisc = await ovpnCtrlStubborn.disconnectVpn();
+    assert(stubbornDisc.mode === 'vpn' && stubbornDisc.state === 'error' && stubbornDisc.serviceRunning === true && ovpnCtrlStubborn.hasActiveTunnelSession(),
+      '[Defect 2] Failed OpenVPN child termination preserves error/vpn/serviceRunning and never fakes disconnected');
+
+    // UI & IPC regression source assertions for Defect 3 lock + sync
+    const vpnModalSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'renderer', 'components', 'VpnModal.tsx'), 'utf8');
+    const useIpcSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'renderer', 'hooks', 'useIpc.ts'), 'utf8');
+    assert(vpnModalSrc.includes('isTunnelLocked') && vpnModalSrc.includes('effectiveProfileId') &&
+           vpnModalSrc.includes('id="select-vpn-profile"') && vpnModalSrc.includes('disabled={isTunnelLocked}'),
+      '[Defect 3 UI] VpnModal disables profile selector while tunnel session is active/locked');
+    assert(vpnModalSrc.includes('btn-vpn-force-disconnect') && vpnModalSrc.includes('Disconnect the active tunnel before switching or removing profiles.'),
+      '[Defect 3 UI] VpnModal displays explicit disconnect instruction and retry-disconnect control');
+    assert(mainTsSrc.includes('VPN_SET_ACTIVE_PROFILE') && mainTsSrc.includes('ok: false') &&
+           useIpcSrc.includes('status?.selectedProfile?.id'),
+      '[Defect 3 IPC] main.ts and useIpc.ts propagate structured errors and keep active profile synced with tunnel status');
+  } finally {
+    fs.rmSync(vpnBugRoot, { recursive: true, force: true });
+  }
+
   console.log(`\n📊 Comprehensive Verification Summary: ${passed} Passed, ${failed} Failed.`);
   if (failed > 0) {
     process.exit(1);
   }
 }
 
-void runAllTests();
+runAllTests().catch((err) => {
+  console.error('Unhandled verification suite error:', err);
+  process.exit(1);
+});

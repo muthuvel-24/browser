@@ -50,10 +50,10 @@ const VpnToggle: React.FC<VpnToggleProps> = ({ status, onEnable, onDisable }) =>
   }, [showDropdown]);
 
   const isConnected = Boolean(status.enabled && status.state === 'connected' && status.verified !== false);
-  const isConnecting = status.state === 'connecting';
+  const isConnecting = status.state === 'connecting' || status.state === 'disconnecting';
 
   const handleToggle = () => {
-    if (status.enabled || isConnected) {
+    if (status.enabled || isConnected || status.serviceRunning || status.serviceInstalled) {
       onDisable();
     } else {
       onEnable(selectedRegion);

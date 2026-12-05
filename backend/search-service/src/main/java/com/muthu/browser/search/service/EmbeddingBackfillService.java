@@ -14,20 +14,27 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Resumable, batched, idempotent vector backfill coordinator for existing `documents` rows.
  *
  * Guarantees:
- * 1. Fails closed when the configured embedding provider/model/dimensions are not ready.
- * 2. Processes cursor-paginated batches (`id > last_processed_id`) so interrupted jobs resume cleanly.
- * 3. Persists progress checkpoints (`last_processed_id`, `processed_count`, `succeeded_count`, `failed_count`,
- *    `status`) in `embedding_migration_state`.
- * 4. Never fabricates synthetic zero vectors when an embedding request fails.
+ * 1. Fails closed (`BLOCKED`) when the embedding provider/model/dimensions are unavailable or mismatched,
+ *    both at startup and if an outage occurs mid-run — never advancing the cursor past unattempted rows
+ *    and never generating fake/zero vectors.
+ * 2. Processes cursor-paginated pending/stale batches (`id > last_processed_id`) without touching already
+ *    `READY` records matching `(model, dimensions)`.
+ * 3. Retries previously `FAILED` records reliably across subsequent runs (and after service restarts) via
+ *    `findFailedBackfillBatch`, while skipping items that already failed within the same invocation to prevent
+ *    infinite retry loops.
+ * 4. Keeps `remainingPendingCount` accurate (including `FAILED` rows until they succeed) and sets accurate
+ *    status (`RUNNING`, `PAUSED`, `BLOCKED`, `COMPLETED`, `COMPLETED_WITH_ERRORS`).
  */
 @Service
 public class EmbeddingBackfillService {
@@ -87,7 +94,7 @@ public class EmbeddingBackfillService {
     }
 
     /**
-     * Bounded-batch variant (also supports deterministic resume/interruption testing with maxBatches).
+     * Bounded-batch variant supporting deterministic pause/resume, provider outage handling, and safe retry of FAILED rows.
      */
     public BackfillStatus runBackfill(int requestedBatchSize, boolean resetCursor, int maxBatches) {
         if (!running.compareAndSet(false, true)) {
@@ -97,19 +104,6 @@ public class EmbeddingBackfillService {
             String targetModel = embeddingService.getModel();
             int targetDims = embeddingService.getExpectedDimensions();
 
-            EmbeddingService.EmbeddingReadiness readiness = embeddingService.checkReadiness();
-            if (!readiness.isReady()) {
-                BackfillStatus current = loadCheckpoint(targetModel, targetDims);
-                String err = "Backfill aborted: " + readiness.statusDetail();
-                saveCheckpoint("BLOCKED", targetModel, targetDims,
-                        resetCursor ? null : current.lastProcessedId(),
-                        resetCursor ? 0 : current.processedCount(),
-                        resetCursor ? 0 : current.succeededCount(),
-                        resetCursor ? 0 : current.failedCount(),
-                        err, false);
-                return getStatus();
-            }
-
             BackfillStatus existing = loadCheckpoint(targetModel, targetDims);
             boolean modelChanged = !targetModel.equals(existing.targetModel())
                     || targetDims != existing.targetDimensions();
@@ -117,15 +111,27 @@ public class EmbeddingBackfillService {
             String cursorId = (resetCursor || modelChanged) ? "" : nonNull(existing.lastProcessedId());
             long processed = (resetCursor || modelChanged) ? 0L : existing.processedCount();
             long succeeded = (resetCursor || modelChanged) ? 0L : existing.succeededCount();
-            long failed = (resetCursor || modelChanged) ? 0L : existing.failedCount();
-            String lastError = null;
 
+            EmbeddingService.EmbeddingReadiness readiness = embeddingService.checkReadiness();
+            if (!readiness.isReady()) {
+                long currentFailed = documentRepository.countFailedBackfill(targetModel, targetDims);
+                String err = truncateError("Backfill blocked: " + readiness.statusDetail());
+                saveCheckpoint("BLOCKED", targetModel, targetDims, cursorId, processed, succeeded, currentFailed, err, false);
+                return getStatus();
+            }
+
+            String lastError = null;
             int safeBatchSize = Math.max(1, Math.min(requestedBatchSize > 0 ? requestedBatchSize : DEFAULT_BATCH_SIZE, 200));
-            saveCheckpoint("RUNNING", targetModel, targetDims, cursorId, processed, succeeded, failed, null, false);
+            long initialFailed = documentRepository.countFailedBackfill(targetModel, targetDims);
+            saveCheckpoint("RUNNING", targetModel, targetDims, cursorId, processed, succeeded, initialFailed, null, false);
 
             int batchesExecuted = 0;
             boolean pausedEarly = false;
+            boolean providerBlocked = false;
+            String blockedError = null;
+            Set<String> failedInCurrentRun = new HashSet<>();
 
+            // Phase 1: Forward cursor pass over unattempted / stale / model-mismatched records
             while (batchesExecuted < maxBatches) {
                 if (Thread.currentThread().isInterrupted()) {
                     pausedEarly = true;
@@ -147,14 +153,20 @@ public class EmbeddingBackfillService {
                         break;
                     }
 
-                    cursorId = doc.getId();
-                    processed++;
+                    if ("READY".equals(doc.getEmbeddingStatus())
+                            && targetModel.equals(doc.getEmbeddingModel())
+                            && Integer.valueOf(targetDims).equals(doc.getEmbeddingDimensions())) {
+                        cursorId = doc.getId();
+                        continue;
+                    }
 
                     String inputText = buildEmbedText(doc);
                     if (inputText.isBlank()) {
-                        failed++;
+                        cursorId = doc.getId();
+                        processed++;
+                        failedInCurrentRun.add(doc.getId());
                         lastError = "Document " + doc.getId() + " has no indexable text";
-                        documentRepository.markEmbeddingFailed(doc.getId(), targetModel, targetDims, lastError);
+                        documentRepository.markEmbeddingFailed(doc.getId(), targetModel, targetDims, truncateError(lastError));
                         continue;
                     }
 
@@ -162,38 +174,171 @@ public class EmbeddingBackfillService {
                     if (outcome.vector().isPresent()) {
                         String vectorLiteral = EmbeddingService.toPgVectorLiteral(outcome.vector().get());
                         documentRepository.updateEmbeddingMetadata(doc.getId(), vectorLiteral, targetModel, targetDims);
+                        cursorId = doc.getId();
+                        processed++;
                         succeeded++;
-                    } else {
-                        failed++;
-                        lastError = outcome.errorDetail() != null
-                                ? outcome.errorDetail()
-                                : "Embedding generation failed";
-                        documentRepository.markEmbeddingFailed(doc.getId(), targetModel, targetDims, lastError);
+                        continue;
                     }
+
+                    if (Thread.currentThread().isInterrupted()) {
+                        pausedEarly = true;
+                        lastError = "Backfill interrupted cleanly at cursor '" + cursorId + "'";
+                        break;
+                    }
+
+                    if (outcome.dimensionMismatch()) {
+                        providerBlocked = true;
+                        blockedError = truncateError("Backfill blocked due to vector dimension mismatch: " + outcome.errorDetail());
+                        break;
+                    }
+
+                    // Check if failure was a provider outage (Ollama down/missing model) rather than single-doc error
+                    EmbeddingService.EmbeddingReadiness midRunReadiness = embeddingService.checkReadiness();
+                    if (!midRunReadiness.isReady()) {
+                        providerBlocked = true;
+                        blockedError = truncateError("Backfill halted mid-batch (provider unavailable): " + midRunReadiness.statusDetail());
+                        break;
+                    }
+
+                    cursorId = doc.getId();
+                    processed++;
+                    failedInCurrentRun.add(doc.getId());
+                    lastError = truncateError(outcome.errorDetail() != null
+                            ? outcome.errorDetail()
+                            : "Embedding generation failed");
+                    documentRepository.markEmbeddingFailed(doc.getId(), targetModel, targetDims, lastError);
+                }
+
+                long failedNow = documentRepository.countFailedBackfill(targetModel, targetDims);
+                if (providerBlocked) {
+                    saveCheckpoint("BLOCKED", targetModel, targetDims, cursorId, processed, succeeded, failedNow, blockedError, false);
+                    return getStatus();
                 }
 
                 saveCheckpoint(pausedEarly ? "PAUSED" : "RUNNING",
-                        targetModel, targetDims, cursorId, processed, succeeded, failed, lastError, false);
+                        targetModel, targetDims, cursorId, processed, succeeded, failedNow, lastError, false);
 
                 if (pausedEarly) {
                     break;
                 }
             }
 
-            long remaining = documentRepository.countPendingBackfill(targetModel, targetDims);
-            String finalState;
-            if (pausedEarly || (batchesExecuted >= maxBatches && remaining > 0)) {
-                finalState = "PAUSED";
-            } else if (remaining == 0 && failed == 0) {
-                finalState = "COMPLETED";
-            } else if (remaining == 0) {
-                finalState = "COMPLETED_WITH_ERRORS";
-            } else {
-                finalState = "PARTIAL";
+            // Phase 2: Retry pass over previously FAILED records (bounded to at most one attempt per FAILED row per run)
+            String retryCursorId = "";
+            boolean moreRetriesRemaining = false;
+            while (!pausedEarly && !providerBlocked && batchesExecuted < maxBatches) {
+                if (Thread.currentThread().isInterrupted()) {
+                    pausedEarly = true;
+                    lastError = "Backfill interrupted cleanly during failed-record retry pass";
+                    break;
+                }
+
+                List<DocumentEntity> retryBatch = documentRepository.findFailedBackfillBatch(
+                        retryCursorId, targetModel, targetDims, safeBatchSize);
+                if (retryBatch == null || retryBatch.isEmpty()) {
+                    break;
+                }
+
+                // Filter out rows that just failed inside Phase 1/2 of this exact invocation (avoid tight infinite loop)
+                List<DocumentEntity> eligibleRetries = retryBatch.stream()
+                        .filter(doc -> !failedInCurrentRun.contains(doc.getId()))
+                        .toList();
+
+                // Always advance in-run retry cursor monotonically past the scanned window
+                retryCursorId = retryBatch.get(retryBatch.size() - 1).getId();
+
+                if (eligibleRetries.isEmpty()) {
+                    continue;
+                }
+
+                batchesExecuted++;
+                for (DocumentEntity doc : eligibleRetries) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        pausedEarly = true;
+                        lastError = "Backfill interrupted during failed-record retry";
+                        break;
+                    }
+
+                    String inputText = buildEmbedText(doc);
+                    if (inputText.isBlank()) {
+                        failedInCurrentRun.add(doc.getId());
+                        lastError = "Document " + doc.getId() + " has no indexable text";
+                        documentRepository.markEmbeddingFailed(doc.getId(), targetModel, targetDims, truncateError(lastError));
+                        continue;
+                    }
+
+                    EmbeddingService.EmbeddingProbeOutcome outcome = embeddingService.probeEmbedding(inputText);
+                    if (outcome.vector().isPresent()) {
+                        String vectorLiteral = EmbeddingService.toPgVectorLiteral(outcome.vector().get());
+                        documentRepository.updateEmbeddingMetadata(doc.getId(), vectorLiteral, targetModel, targetDims);
+                        processed++;
+                        succeeded++;
+                        continue;
+                    }
+
+                    if (Thread.currentThread().isInterrupted()) {
+                        pausedEarly = true;
+                        lastError = "Backfill interrupted cleanly during failed-record retry pass";
+                        break;
+                    }
+
+                    if (outcome.dimensionMismatch()) {
+                        providerBlocked = true;
+                        blockedError = truncateError("Backfill retry blocked due to vector dimension mismatch: " + outcome.errorDetail());
+                        break;
+                    }
+
+                    EmbeddingService.EmbeddingReadiness midRunReadiness = embeddingService.checkReadiness();
+                    if (!midRunReadiness.isReady()) {
+                        providerBlocked = true;
+                        blockedError = truncateError("Backfill retry halted (provider unavailable): " + midRunReadiness.statusDetail());
+                        break;
+                    }
+
+                    processed++;
+                    failedInCurrentRun.add(doc.getId());
+                    lastError = truncateError(outcome.errorDetail() != null
+                            ? outcome.errorDetail()
+                            : "Embedding retry failed");
+                    documentRepository.markEmbeddingFailed(doc.getId(), targetModel, targetDims, lastError);
+                }
+
+                long failedNow = documentRepository.countFailedBackfill(targetModel, targetDims);
+                if (providerBlocked) {
+                    saveCheckpoint("BLOCKED", targetModel, targetDims, cursorId, processed, succeeded, failedNow, blockedError, false);
+                    return getStatus();
+                }
+
+                saveCheckpoint(pausedEarly ? "PAUSED" : "RUNNING",
+                        targetModel, targetDims, cursorId, processed, succeeded, failedNow, lastError, false);
             }
 
-            saveCheckpoint(finalState, targetModel, targetDims, cursorId, processed, succeeded, failed,
-                    lastError, "COMPLETED".equals(finalState) || "COMPLETED_WITH_ERRORS".equals(finalState));
+            if (!pausedEarly && !providerBlocked && batchesExecuted >= maxBatches) {
+                List<DocumentEntity> nextPending = documentRepository.findPendingBackfillBatch(cursorId, targetModel, targetDims, 1);
+                List<DocumentEntity> nextRetry = documentRepository.findFailedBackfillBatch(retryCursorId, targetModel, targetDims, 10);
+                boolean hasEligibleRetry = nextRetry != null && nextRetry.stream().anyMatch(d -> !failedInCurrentRun.contains(d.getId()));
+                moreRetriesRemaining = (nextPending != null && !nextPending.isEmpty()) || hasEligibleRetry;
+            }
+
+            long totalRemaining = documentRepository.countPendingBackfill(targetModel, targetDims);
+            long failedInDb = documentRepository.countFailedBackfill(targetModel, targetDims);
+            long nonFailedRemaining = Math.max(0L, totalRemaining - failedInDb);
+
+            String finalState;
+            boolean isTerminalSuccess = false;
+            if (pausedEarly || moreRetriesRemaining || nonFailedRemaining > 0) {
+                finalState = "PAUSED";
+            } else if (totalRemaining == 0) {
+                finalState = "COMPLETED";
+                isTerminalSuccess = true;
+                lastError = null;
+            } else {
+                // Forward scan finished (nonFailedRemaining == 0), but one or more records remain FAILED
+                finalState = "COMPLETED_WITH_ERRORS";
+            }
+
+            saveCheckpoint(finalState, targetModel, targetDims, cursorId, processed, succeeded, failedInDb,
+                    lastError, isTerminalSuccess);
             return getStatus();
         } catch (Exception e) {
             log.error("Embedding backfill terminated unexpectedly: {}", e.getMessage(), e);
@@ -208,9 +353,11 @@ public class EmbeddingBackfillService {
         int targetDims = embeddingService != null ? embeddingService.getExpectedDimensions() : EmbeddingService.CANONICAL_EMBEDDING_DIMENSIONS;
         BackfillStatus cp = loadCheckpoint(targetModel, targetDims);
         long pending = 0;
+        long failedInDb = cp.failedCount();
         try {
             if (documentRepository != null) {
                 pending = documentRepository.countPendingBackfill(targetModel, targetDims);
+                failedInDb = documentRepository.countFailedBackfill(targetModel, targetDims);
             }
         } catch (Exception ignored) {
             pending = -1;
@@ -222,7 +369,7 @@ public class EmbeddingBackfillService {
                 cp.lastProcessedId(),
                 cp.processedCount(),
                 cp.succeededCount(),
-                cp.failedCount(),
+                failedInDb,
                 pending,
                 cp.lastError(),
                 cp.updatedAt()
@@ -372,6 +519,11 @@ public class EmbeddingBackfillService {
         } catch (SQLException e) {
             log.debug("Checkpoint persistence skipped ({}): {}", MIGRATION_JOB_ID, e.getMessage());
         }
+    }
+
+    private static String truncateError(String err) {
+        if (err == null) return null;
+        return err.length() > 1000 ? err.substring(0, 1000) : err;
     }
 
     private static String nonNull(String s) {

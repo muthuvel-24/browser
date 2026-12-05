@@ -9,11 +9,23 @@ interface VpnModalProps {
   onSelectProfileFile?: () => Promise<{
     canceled: boolean;
     error?: string;
+    activeSwitchBlocked?: boolean;
+    message?: string;
     profiles: VpnProfileSummary[];
     activeProfileId: string | null;
   }>;
-  onSetActiveProfile?: (profileId: string) => Promise<void>;
-  onRemoveProfile?: (profileId: string) => Promise<void>;
+  onSetActiveProfile?: (profileId: string) => Promise<{
+    ok?: boolean;
+    error?: string;
+    profiles: VpnProfileSummary[];
+    activeProfileId: string | null;
+  } | void>;
+  onRemoveProfile?: (profileId: string) => Promise<{
+    ok?: boolean;
+    error?: string;
+    profiles: VpnProfileSummary[];
+    activeProfileId: string | null;
+  } | void>;
   onEnable: (arg?: VpnRegion | { region?: VpnRegion; profileId?: string }) => Promise<VpnStatus | undefined> | void;
   onDisable: () => void;
   onEnableProxy?: (config: { protocol: ProxyProtocol; host: string; port: number; region?: VpnRegion }) => Promise<VpnStatus | undefined>;
@@ -29,6 +41,7 @@ const LOCATIONS: Array<{ id: VpnRegion; label: string }> = [
 
 function getStatusBadgeText(status: VpnStatus): { text: string; active: boolean } {
   if (status.state === 'connecting') return { text: 'VERIFYING...', active: false };
+  if (status.state === 'disconnecting') return { text: 'DISCONNECTING...', active: false };
   if (status.state === 'error') return { text: 'ERROR / UNVERIFIED', active: false };
   if (status.enabled && status.state === 'connected' && status.verified !== false) {
     if (status.mode === 'https-proxy') return { text: 'HTTPS PROXY CONNECTED', active: true };
@@ -74,15 +87,26 @@ export const VpnModal: React.FC<VpnModalProps> = ({
     status.state === 'connected' &&
     status.verified
   );
+  const isTunnelLocked = Boolean(
+    isVpnActive ||
+    status.state === 'connecting' ||
+    status.state === 'disconnecting' ||
+    status.serviceRunning ||
+    status.serviceInstalled
+  );
   const isProxyActive = status.mode === 'http-proxy' || status.mode === 'https-proxy' || status.mode === 'socks5-proxy';
+  // Displayed profile strictly matches the active connected tunnel when locked
+  const effectiveProfileId = isTunnelLocked && status.selectedProfile?.id
+    ? status.selectedProfile.id
+    : (activeProfileId || status.selectedProfile?.id);
   const selectedProfile =
-    profiles.find((p) => p.id === (activeProfileId || status.selectedProfile?.id)) ||
+    profiles.find((p) => p.id === effectiveProfileId) ||
     status.selectedProfile ||
     null;
 
   const handleToggleVpn = () => {
     setProfileError(null);
-    if (isVpnActive || status.enabled) {
+    if (isTunnelLocked || status.enabled) {
       onDisable();
       setIpData(null);
     } else {
@@ -97,11 +121,34 @@ export const VpnModal: React.FC<VpnModalProps> = ({
     setIsSelectingFile(true);
     try {
       const res = await onSelectProfileFile();
-      if (res && !res.canceled && res.error) {
-        setProfileError(res.error);
+      if (res && !res.canceled) {
+        if (res.error) setProfileError(res.error);
+        else if (res.activeSwitchBlocked && res.message) setProfileError(res.message);
       }
     } finally {
       setIsSelectingFile(false);
+    }
+  };
+
+  const handleProfileChange = async (nextId: string) => {
+    if (!nextId || !onSetActiveProfile) return;
+    setProfileError(null);
+    if (isTunnelLocked) {
+      setProfileError('Disconnect the active VPN tunnel before switching profiles.');
+      return;
+    }
+    const res = await onSetActiveProfile(nextId);
+    if (res && res.error) {
+      setProfileError(res.error);
+    }
+  };
+
+  const handleProfileRemove = async (profileId: string) => {
+    if (!onRemoveProfile) return;
+    setProfileError(null);
+    const res = await onRemoveProfile(profileId);
+    if (res && res.error) {
+      setProfileError(res.error);
     }
   };
 
@@ -192,13 +239,31 @@ export const VpnModal: React.FC<VpnModalProps> = ({
               <label className="switch">
                 <input
                   type="checkbox"
-                  checked={isVpnActive}
+                  checked={isVpnActive || status.serviceRunning === true}
                   onChange={handleToggleVpn}
-                  disabled={!selectedProfile && !isVpnActive}
+                  disabled={(!selectedProfile && !isTunnelLocked) || status.state === 'connecting' || status.state === 'disconnecting'}
                 />
                 <span className="slider"></span>
               </label>
             </div>
+
+            {isTunnelLocked && (
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '-6px' }}>
+                <span className="vpn-proxy-note" style={{ color: '#fdd663', margin: 0 }}>
+                  Disconnect the active tunnel before switching or removing profiles.
+                </span>
+                {(status.state === 'error' || status.serviceRunning || status.serviceInstalled) && (
+                  <button
+                    type="button"
+                    className="vpn-verify-btn"
+                    id="btn-vpn-force-disconnect"
+                    onClick={handleToggleVpn}
+                  >
+                    Disconnect
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* Profile Picker & List */}
             <div className="vpn-field-group">
@@ -219,14 +284,11 @@ export const VpnModal: React.FC<VpnModalProps> = ({
                 <div style={{ display: 'flex', gap: '6px', marginTop: '6px' }}>
                   <select
                     className="vpn-select"
+                    id="select-vpn-profile"
                     style={{ flex: 1 }}
+                    disabled={isTunnelLocked}
                     value={selectedProfile?.id || ''}
-                    onChange={(e) => {
-                      const nextId = e.target.value;
-                      if (nextId && onSetActiveProfile) {
-                        void onSetActiveProfile(nextId);
-                      }
-                    }}
+                    onChange={(e) => void handleProfileChange(e.target.value)}
                   >
                     {profiles.map((p) => (
                       <option key={p.id} value={p.id}>
@@ -238,8 +300,14 @@ export const VpnModal: React.FC<VpnModalProps> = ({
                     <button
                       type="button"
                       className="vpn-verify-btn"
-                      title="Remove selected WireGuard profile"
-                      onClick={() => void onRemoveProfile(selectedProfile.id)}
+                      id="btn-vpn-remove-profile"
+                      disabled={isTunnelLocked}
+                      title={
+                        isTunnelLocked
+                          ? 'Disconnect the active VPN tunnel before removing this profile'
+                          : 'Remove selected WireGuard profile'
+                      }
+                      onClick={() => void handleProfileRemove(selectedProfile.id)}
                     >
                       Remove
                     </button>

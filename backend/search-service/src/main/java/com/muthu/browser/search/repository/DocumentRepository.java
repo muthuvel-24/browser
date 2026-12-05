@@ -96,6 +96,7 @@ public interface DocumentRepository extends JpaRepository<DocumentEntity, String
         WHERE embedding IS NOT NULL
           AND embedding_model = :model
           AND embedding_dimensions = :dimensions
+          AND embedding_status = 'READY'
         """, nativeQuery = true)
     long countMatchingEmbeddedDocuments(@Param("model") String model, @Param("dimensions") int dimensions);
 
@@ -106,18 +107,19 @@ public interface DocumentRepository extends JpaRepository<DocumentEntity, String
     long countEmbeddedDocuments();
 
     /**
-     * Cursor-paged batch of documents missing embeddings or carrying mismatched model/dimensions.
+     * Cursor-paged batch of first-pass pending, stale, or model-mismatched documents
+     * (excludes rows already recorded as FAILED for the exact target model/dimensions; those are retried via findFailedBackfillBatch).
      */
     @Query(value = """
         SELECT * FROM documents d
         WHERE (:afterId = '' OR d.id > :afterId)
           AND (
-              d.embedding IS NULL
-              OR d.embedding_model IS NULL
+              d.embedding_model IS NULL
               OR d.embedding_model <> :model
               OR d.embedding_dimensions IS NULL
               OR d.embedding_dimensions <> :dimensions
-              OR d.embedding_status <> 'READY'
+              OR (d.embedding_status <> 'READY' AND d.embedding_status <> 'FAILED')
+              OR (d.embedding IS NULL AND d.embedding_status = 'READY')
           )
         ORDER BY d.id ASC
         LIMIT :batchSize
@@ -128,6 +130,27 @@ public interface DocumentRepository extends JpaRepository<DocumentEntity, String
             @Param("dimensions") int dimensions,
             @Param("batchSize") int batchSize);
 
+    /**
+     * Cursor-paged batch of FAILED records eligible for retry under the active model and dimensions.
+     */
+    @Query(value = """
+        SELECT * FROM documents d
+        WHERE (:afterId = '' OR d.id > :afterId)
+          AND d.embedding_status = 'FAILED'
+          AND d.embedding_model = :model
+          AND d.embedding_dimensions = :dimensions
+        ORDER BY d.id ASC
+        LIMIT :batchSize
+        """, nativeQuery = true)
+    List<DocumentEntity> findFailedBackfillBatch(
+            @Param("afterId") String afterId,
+            @Param("model") String model,
+            @Param("dimensions") int dimensions,
+            @Param("batchSize") int batchSize);
+
+    /**
+     * Counts all incomplete documents (both unattempted/stale AND FAILED) for active model/dimensions.
+     */
     @Query(value = """
         SELECT COUNT(*) FROM documents d
         WHERE d.embedding IS NULL
@@ -138,4 +161,15 @@ public interface DocumentRepository extends JpaRepository<DocumentEntity, String
            OR d.embedding_status <> 'READY'
         """, nativeQuery = true)
     long countPendingBackfill(@Param("model") String model, @Param("dimensions") int dimensions);
+
+    /**
+     * Counts documents currently in FAILED status for the target model and dimensions.
+     */
+    @Query(value = """
+        SELECT COUNT(*) FROM documents d
+        WHERE d.embedding_status = 'FAILED'
+          AND d.embedding_model = :model
+          AND d.embedding_dimensions = :dimensions
+        """, nativeQuery = true)
+    long countFailedBackfill(@Param("model") String model, @Param("dimensions") int dimensions);
 }

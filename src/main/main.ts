@@ -638,14 +638,17 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC.VPN_SET_ACTIVE_PROFILE, (event, profileId: unknown) => {
     assertAuthorizedSender(event, IPC.VPN_SET_ACTIVE_PROFILE);
     if (typeof profileId !== 'string' || !profileId.trim() || profileId.length > 128) {
-      return { error: 'Invalid profile ID.', ...vpnController.listProfiles() };
+      return { ok: false, error: 'Invalid profile ID.', ...vpnController.listProfiles(), status: vpnController.getVpnStatus() };
     }
     try {
-      return vpnController.setActiveProfile(profileId.trim());
+      const updated = vpnController.setActiveProfile(profileId.trim());
+      return { ok: true, ...updated, status: vpnController.getVpnStatus() };
     } catch (err) {
       return {
-        error: err instanceof Error ? err.message : 'Profile not found.',
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to select WireGuard profile.',
         ...vpnController.listProfiles(),
+        status: vpnController.getVpnStatus(),
       };
     }
   });
@@ -653,9 +656,19 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC.VPN_REMOVE_PROFILE, async (event, profileId: unknown) => {
     assertAuthorizedSender(event, IPC.VPN_REMOVE_PROFILE);
     if (typeof profileId !== 'string' || !profileId.trim() || profileId.length > 128) {
-      return vpnController.listProfiles();
+      return { ok: false, error: 'Invalid profile ID.', ...vpnController.listProfiles(), status: vpnController.getVpnStatus() };
     }
-    return vpnController.removeProfile(profileId.trim());
+    try {
+      const updated = await vpnController.removeProfile(profileId.trim());
+      return { ok: true, ...updated, status: vpnController.getVpnStatus() };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to remove WireGuard profile.',
+        ...vpnController.listProfiles(),
+        status: vpnController.getVpnStatus(),
+      };
+    }
   });
 
   ipcMain.handle(IPC.VPN_ENABLE, async (event, arg?: unknown) => {

@@ -21,7 +21,10 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -59,19 +62,18 @@ class EmbeddingBackfillIntegrationTest {
                         String model = (String) args[1];
                         int dims = (int) args[2];
                         int batchSize = (int) args[3];
-                        List<DocumentEntity> list = new ArrayList<>();
                         String sql = """
                                 SELECT id, url, title, snippet, content, domain, embedding_model,
                                        embedding_dimensions, embedding_status, embedding_error
                                 FROM documents
                                 WHERE (? = '' OR id > ?)
                                   AND (
-                                      embedding IS NULL
-                                      OR embedding_model IS NULL
+                                      embedding_model IS NULL
                                       OR embedding_model <> ?
                                       OR embedding_dimensions IS NULL
                                       OR embedding_dimensions <> ?
-                                      OR embedding_status <> 'READY'
+                                      OR (embedding_status <> 'READY' AND embedding_status <> 'FAILED')
+                                      OR (embedding IS NULL AND embedding_status = 'READY')
                                   )
                                 ORDER BY id ASC
                                 LIMIT ?
@@ -84,25 +86,37 @@ class EmbeddingBackfillIntegrationTest {
                             ps.setInt(4, dims);
                             ps.setInt(5, batchSize);
                             try (ResultSet rs = ps.executeQuery()) {
-                                while (rs.next()) {
-                                    DocumentEntity e = new DocumentEntity(
-                                            rs.getString("id"),
-                                            rs.getString("url"),
-                                            rs.getString("title"),
-                                            rs.getString("snippet"),
-                                            rs.getString("content"),
-                                            rs.getString("domain")
-                                    );
-                                    e.setEmbeddingModel(rs.getString("embedding_model"));
-                                    int d = rs.getInt("embedding_dimensions");
-                                    e.setEmbeddingDimensions(rs.wasNull() ? null : d);
-                                    e.setEmbeddingStatus(rs.getString("embedding_status"));
-                                    e.setEmbeddingError(rs.getString("embedding_error"));
-                                    list.add(e);
-                                }
+                                yield extractDocumentEntities(rs);
                             }
                         }
-                        yield list;
+                    }
+                    case "findFailedBackfillBatch" -> {
+                        String afterId = (String) args[0];
+                        String model = (String) args[1];
+                        int dims = (int) args[2];
+                        int batchSize = (int) args[3];
+                        String sql = """
+                                SELECT id, url, title, snippet, content, domain, embedding_model,
+                                       embedding_dimensions, embedding_status, embedding_error
+                                FROM documents
+                                WHERE (? = '' OR id > ?)
+                                  AND embedding_status = 'FAILED'
+                                  AND embedding_model = ?
+                                  AND embedding_dimensions = ?
+                                ORDER BY id ASC
+                                LIMIT ?
+                                """;
+                        try (Connection conn = ds.getConnection();
+                             PreparedStatement ps = conn.prepareStatement(sql)) {
+                            ps.setString(1, afterId);
+                            ps.setString(2, afterId);
+                            ps.setString(3, model);
+                            ps.setInt(4, dims);
+                            ps.setInt(5, batchSize);
+                            try (ResultSet rs = ps.executeQuery()) {
+                                yield extractDocumentEntities(rs);
+                            }
+                        }
                     }
                     case "countPendingBackfill" -> {
                         String model = (String) args[0];
@@ -132,6 +146,26 @@ class EmbeddingBackfillIntegrationTest {
                         String sql = """
                                 SELECT COUNT(*) FROM documents
                                 WHERE embedding IS NOT NULL
+                                  AND embedding_model = ?
+                                  AND embedding_dimensions = ?
+                                  AND embedding_status = 'READY'
+                                """;
+                        try (Connection conn = ds.getConnection();
+                             PreparedStatement ps = conn.prepareStatement(sql)) {
+                            ps.setString(1, model);
+                            ps.setInt(2, dims);
+                            try (ResultSet rs = ps.executeQuery()) {
+                                rs.next();
+                                yield rs.getLong(1);
+                            }
+                        }
+                    }
+                    case "countFailedBackfill" -> {
+                        String model = (String) args[0];
+                        int dims = (int) args[1];
+                        String sql = """
+                                SELECT COUNT(*) FROM documents
+                                WHERE embedding_status = 'FAILED'
                                   AND embedding_model = ?
                                   AND embedding_dimensions = ?
                                 """;
@@ -198,6 +232,27 @@ class EmbeddingBackfillIntegrationTest {
                     default -> throw new UnsupportedOperationException("Unimplemented repo method: " + method.getName());
                 }
         );
+    }
+
+    private static List<DocumentEntity> extractDocumentEntities(ResultSet rs) throws SQLException {
+        List<DocumentEntity> list = new ArrayList<>();
+        while (rs.next()) {
+            DocumentEntity e = new DocumentEntity(
+                    rs.getString("id"),
+                    rs.getString("url"),
+                    rs.getString("title"),
+                    rs.getString("snippet"),
+                    rs.getString("content"),
+                    rs.getString("domain")
+            );
+            e.setEmbeddingModel(rs.getString("embedding_model"));
+            int d = rs.getInt("embedding_dimensions");
+            e.setEmbeddingDimensions(rs.wasNull() ? null : d);
+            e.setEmbeddingStatus(rs.getString("embedding_status"));
+            e.setEmbeddingError(rs.getString("embedding_error"));
+            list.add(e);
+        }
+        return list;
     }
 
     private static void initH2SchemaWithLegacyAndMissingRows(DataSource ds) throws SQLException {
@@ -389,5 +444,356 @@ class EmbeddingBackfillIntegrationTest {
         assertEquals(3L, blocked.remainingPendingCount());
         // Must still only have doc-004; doc-001..doc-003 remain un-embedded (never synthetic zero vectors)
         assertEquals(1L, repo.countMatchingEmbeddedDocuments("nomic-embed-text", 768));
+    }
+
+    @Test
+    void integrationSingleDocumentFailureThenRetrySucceedsWithoutReembeddingReadyRows() throws Exception {
+        DataSource h2Ds = createH2DataSource("backfill_retry_single_db");
+        initH2SchemaWithLegacyAndMissingRows(h2Ds);
+        DocumentRepository repo = createH2SqlRepository(h2Ds);
+
+        AtomicBoolean failDoc2 = new AtomicBoolean(true);
+        Map<String, AtomicInteger> docCalls = new ConcurrentHashMap<>();
+        HttpServer mockOllama = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        mockOllama.createContext("/api/tags", exchange -> {
+            byte[] payload = "{\"models\":[{\"name\":\"nomic-embed-text:latest\"}]}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(payload);
+            }
+        });
+        mockOllama.createContext("/api/embeddings", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            String key = classifyPrompt(body);
+            docCalls.computeIfAbsent(key, k -> new AtomicInteger(0)).incrementAndGet();
+
+            if ("doc-002".equals(key) && failDoc2.get()) {
+                byte[] err = "{\"error\":\"transient doc-002 parse failure\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(500, err.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(err);
+                }
+                return;
+            }
+            byte[] payload = ("{\"embedding\":" + jsonFloatArray(768, 0.25f) + "}").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(payload);
+            }
+        });
+        mockOllama.start();
+
+        try {
+            int port = mockOllama.getAddress().getPort();
+            EmbeddingService embedService = new EmbeddingService(
+                    "ollama", "http://127.0.0.1:" + port, "nomic-embed-text", 768, true,
+                    HttpClient.newHttpClient(), new com.fasterxml.jackson.databind.ObjectMapper()
+            );
+            EmbeddingBackfillService backfill = new EmbeddingBackfillService(repo, embedService, h2Ds);
+
+            // Run 1: doc-002 fails transiently; doc-001 & doc-003 succeed; cursor reaches doc-003.
+            // Failed record stays visible in remainingPendingCount and failedCount.
+            EmbeddingBackfillService.BackfillStatus run1 = backfill.runBackfill(2, true);
+            assertEquals("COMPLETED_WITH_ERRORS", run1.status());
+            assertEquals("doc-003", run1.lastProcessedId());
+            assertEquals(1L, run1.failedCount());
+            assertEquals(1L, run1.remainingPendingCount());
+            assertEquals(3L, repo.countMatchingEmbeddedDocuments("nomic-embed-text", 768));
+            assertEquals(1, docCalls.get("doc-002").get(), "Failed doc-002 must not be retried infinitely inside Run 1");
+
+            // Provider fixes transient issue; simulate resumed run (resetCursor = false)
+            failDoc2.set(false);
+            EmbeddingBackfillService.BackfillStatus run2 = backfill.runBackfill(2, false);
+            assertEquals("COMPLETED", run2.status());
+            assertEquals(0L, run2.failedCount());
+            assertEquals(0L, run2.remainingPendingCount());
+            assertEquals(4L, repo.countMatchingEmbeddedDocuments("nomic-embed-text", 768));
+
+            // doc-001 & doc-003 must remain at 1 total embedding call each; doc-004 never called
+            assertEquals(1, docCalls.get("doc-001").get());
+            assertEquals(1, docCalls.get("doc-003").get());
+            assertNull(docCalls.get("doc-004"));
+            assertEquals(2, docCalls.get("doc-002").get());
+        } finally {
+            mockOllama.stop(0);
+        }
+    }
+
+    @Test
+    void integrationMidBatchOllamaOutageHaltsAndRecoversAfterServiceRestart() throws Exception {
+        DataSource h2Ds = createH2DataSource("backfill_mid_outage_restart_db");
+        initH2SchemaWithLegacyAndMissingRows(h2Ds);
+        DocumentRepository repo = createH2SqlRepository(h2Ds);
+
+        AtomicBoolean ollamaUp = new AtomicBoolean(true);
+        AtomicBoolean crashOnceOnDoc2 = new AtomicBoolean(true);
+        Map<String, AtomicInteger> docCalls = new ConcurrentHashMap<>();
+        HttpServer mockOllama = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        mockOllama.createContext("/api/tags", exchange -> {
+            if (!ollamaUp.get()) {
+                byte[] err = "{\"error\":\"service restarting\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(503, err.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(err);
+                }
+                return;
+            }
+            byte[] payload = "{\"models\":[{\"name\":\"nomic-embed-text:latest\"}]}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(payload);
+            }
+        });
+        mockOllama.createContext("/api/embeddings", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            String key = classifyPrompt(body);
+            docCalls.computeIfAbsent(key, k -> new AtomicInteger(0)).incrementAndGet();
+
+            // Simulate Ollama crashing mid-batch once when doc-002 is requested
+            if ("doc-002".equals(key) && crashOnceOnDoc2.getAndSet(false)) {
+                ollamaUp.set(false);
+            }
+            if (!ollamaUp.get()) {
+                byte[] err = "{\"error\":\"connection refused\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(503, err.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(err);
+                }
+                return;
+            }
+            byte[] payload = ("{\"embedding\":" + jsonFloatArray(768, 0.41f) + "}").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(payload);
+            }
+        });
+        mockOllama.start();
+
+        try {
+            int port = mockOllama.getAddress().getPort();
+            EmbeddingService embedService = new EmbeddingService(
+                    "ollama", "http://127.0.0.1:" + port, "nomic-embed-text", 768, true,
+                    HttpClient.newHttpClient(), new com.fasterxml.jackson.databind.ObjectMapper()
+            );
+            EmbeddingBackfillService service1 = new EmbeddingBackfillService(repo, embedService, h2Ds);
+
+            EmbeddingBackfillService.BackfillStatus blocked = service1.runBackfill(10, true);
+            assertEquals("BLOCKED", blocked.status());
+            assertEquals("doc-001", blocked.lastProcessedId(), "Cursor must halt at last READY doc and not skip doc-002");
+            assertEquals(2L, blocked.remainingPendingCount());
+            assertEquals(2L, repo.countMatchingEmbeddedDocuments("nomic-embed-text", 768));
+
+            // Simulate full application/service restart with Ollama restored
+            ollamaUp.set(true);
+            EmbeddingBackfillService restartedService = new EmbeddingBackfillService(repo, embedService, h2Ds);
+            EmbeddingBackfillService.BackfillStatus recovered = restartedService.runBackfill(10, false);
+            assertEquals("COMPLETED", recovered.status());
+            assertEquals("doc-003", recovered.lastProcessedId());
+            assertEquals(0L, recovered.failedCount());
+            assertEquals(0L, recovered.remainingPendingCount());
+            assertEquals(4L, repo.countMatchingEmbeddedDocuments("nomic-embed-text", 768));
+            assertEquals(1, docCalls.get("doc-001").get(), "doc-001 preserved across outage without re-embedding");
+        } finally {
+            mockOllama.stop(0);
+        }
+    }
+
+    @Test
+    void integrationMultiBatchMixedFailuresNoInfiniteRetryAndSafeRestartRecovery() throws Exception {
+        DataSource h2Ds = createH2DataSource("backfill_multi_batch_mixed_db");
+        initH2SchemaWithLegacyAndMissingRows(h2Ds);
+        try (Connection conn = h2Ds.getConnection(); Statement st = conn.createStatement()) {
+            st.execute("""
+                    INSERT INTO documents (id, url, title, snippet, content, domain, embedding, embedding_model, embedding_dimensions, embedding_status)
+                    VALUES ('doc-005', 'https://e.example', 'Permanent Fail Doc', 'Summary E', 'Content E', 'e.example', NULL, NULL, NULL, 'PENDING')
+                    """);
+            st.execute("""
+                    INSERT INTO documents (id, url, title, snippet, content, domain, embedding, embedding_model, embedding_dimensions, embedding_status)
+                    VALUES ('doc-006', 'https://f.example', 'Healthy Late Doc', 'Summary F', 'Content F', 'f.example', NULL, NULL, NULL, 'PENDING')
+                    """);
+        }
+        DocumentRepository repo = createH2SqlRepository(h2Ds);
+
+        AtomicBoolean failTransientDoc2 = new AtomicBoolean(true);
+        Map<String, AtomicInteger> docCalls = new ConcurrentHashMap<>();
+        HttpServer mockOllama = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        mockOllama.createContext("/api/tags", exchange -> {
+            byte[] payload = "{\"models\":[{\"name\":\"nomic-embed-text:latest\"}]}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(payload);
+            }
+        });
+        mockOllama.createContext("/api/embeddings", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            String key = classifyPrompt(body);
+            docCalls.computeIfAbsent(key, k -> new AtomicInteger(0)).incrementAndGet();
+
+            if ("doc-002".equals(key) && failTransientDoc2.get()) {
+                byte[] err = "{\"error\":\"temporary timeout\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(500, err.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(err);
+                }
+                return;
+            }
+            if ("doc-005".equals(key)) {
+                byte[] err = "{\"error\":\"permanent malformed doc\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(400, err.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(err);
+                }
+                return;
+            }
+            byte[] payload = ("{\"embedding\":" + jsonFloatArray(768, 0.52f) + "}").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(payload);
+            }
+        });
+        mockOllama.start();
+
+        try {
+            int port = mockOllama.getAddress().getPort();
+            EmbeddingService embedService = new EmbeddingService(
+                    "ollama", "http://127.0.0.1:" + port, "nomic-embed-text", 768, true,
+                    HttpClient.newHttpClient(), new com.fasterxml.jackson.databind.ObjectMapper()
+            );
+            EmbeddingBackfillService service1 = new EmbeddingBackfillService(repo, embedService, h2Ds);
+
+            // Batch size 2 across 5 pending/stale docs -> multiple batches with doc-002 & doc-005 failing
+            EmbeddingBackfillService.BackfillStatus run1 = service1.runBackfill(2, true);
+            assertEquals("COMPLETED_WITH_ERRORS", run1.status());
+            assertEquals(2L, run1.failedCount());
+            assertEquals(2L, run1.remainingPendingCount());
+            assertEquals(4L, repo.countMatchingEmbeddedDocuments("nomic-embed-text", 768));
+            assertEquals(1, docCalls.get("doc-002").get());
+            assertEquals(1, docCalls.get("doc-005").get());
+
+            // Recover transient doc-002 while doc-005 still fails, using new service instance
+            failTransientDoc2.set(false);
+            EmbeddingBackfillService restarted = new EmbeddingBackfillService(repo, embedService, h2Ds);
+            EmbeddingBackfillService.BackfillStatus run2 = restarted.runBackfill(2, false);
+            assertEquals("COMPLETED_WITH_ERRORS", run2.status());
+            assertEquals(1L, run2.failedCount());
+            assertEquals(1L, run2.remainingPendingCount());
+            assertEquals(5L, repo.countMatchingEmbeddedDocuments("nomic-embed-text", 768));
+
+            // Healthy docs from Run 1 never re-embedded; each failed record retried at most once in Run 2
+            assertEquals(1, docCalls.get("doc-001").get());
+            assertEquals(1, docCalls.get("doc-003").get());
+            assertEquals(1, docCalls.get("doc-006").get());
+            assertNull(docCalls.get("doc-004"));
+            assertEquals(2, docCalls.get("doc-002").get());
+            assertEquals(2, docCalls.get("doc-005").get());
+        } finally {
+            mockOllama.stop(0);
+        }
+    }
+
+    @Test
+    void integrationInterruptedBackfillAndDimensionMismatchBehaveSafely() throws Exception {
+        DataSource h2Ds = createH2DataSource("backfill_interrupt_mismatch_db");
+        initH2SchemaWithLegacyAndMissingRows(h2Ds);
+        DocumentRepository repo = createH2SqlRepository(h2Ds);
+
+        Thread callerThread = Thread.currentThread();
+        AtomicBoolean interruptOnceOnDoc2 = new AtomicBoolean(true);
+        AtomicBoolean returnWrongDimsOnDoc3 = new AtomicBoolean(true);
+        Map<String, AtomicInteger> docCalls = new ConcurrentHashMap<>();
+
+        HttpServer mockOllama = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        mockOllama.createContext("/api/tags", exchange -> {
+            byte[] payload = "{\"models\":[{\"name\":\"nomic-embed-text:latest\"}]}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(payload);
+            }
+        });
+        mockOllama.createContext("/api/embeddings", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            String key = classifyPrompt(body);
+            docCalls.computeIfAbsent(key, k -> new AtomicInteger(0)).incrementAndGet();
+
+            if ("doc-002".equals(key) && interruptOnceOnDoc2.getAndSet(false)) {
+                callerThread.interrupt();
+                try {
+                    Thread.sleep(60);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                byte[] err = "{\"error\":\"interrupted\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(503, err.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(err);
+                }
+                return;
+            }
+
+            if ("doc-003".equals(key) && returnWrongDimsOnDoc3.get()) {
+                byte[] badDims = ("{\"embedding\":" + jsonFloatArray(384, 0.1f) + "}").getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, badDims.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(badDims);
+                }
+                return;
+            }
+
+            byte[] payload = ("{\"embedding\":" + jsonFloatArray(768, 0.61f) + "}").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(payload);
+            }
+        });
+        mockOllama.start();
+
+        try {
+            int port = mockOllama.getAddress().getPort();
+            EmbeddingService embedService = new EmbeddingService(
+                    "ollama", "http://127.0.0.1:" + port, "nomic-embed-text", 768, true,
+                    HttpClient.newHttpClient(), new com.fasterxml.jackson.databind.ObjectMapper()
+            );
+            EmbeddingBackfillService service1 = new EmbeddingBackfillService(repo, embedService, h2Ds);
+
+            // Step 1: Interrupt hits during doc-002 after doc-001 completes -> saves PAUSED cleanly at doc-001
+            EmbeddingBackfillService.BackfillStatus interrupted = service1.runBackfill(10, true);
+            Thread.interrupted(); // clear interrupt flag before continuing test
+            assertEquals("PAUSED", interrupted.status());
+            assertEquals("doc-001", interrupted.lastProcessedId());
+            assertEquals(2L, interrupted.remainingPendingCount());
+            assertEquals(2L, repo.countMatchingEmbeddedDocuments("nomic-embed-text", 768));
+
+            // Step 2: Resume -> doc-002 embeds cleanly, then doc-003 returns wrong 384 dims -> BLOCKED without fake vector
+            EmbeddingBackfillService service2 = new EmbeddingBackfillService(repo, embedService, h2Ds);
+            EmbeddingBackfillService.BackfillStatus mismatchBlocked = service2.runBackfill(10, false);
+            assertEquals("BLOCKED", mismatchBlocked.status());
+            assertEquals("doc-002", mismatchBlocked.lastProcessedId());
+            assertEquals(1L, mismatchBlocked.remainingPendingCount());
+            assertEquals(3L, repo.countMatchingEmbeddedDocuments("nomic-embed-text", 768));
+
+            // Step 3: Fix provider vector dims and resume -> doc-003 finishes without reprocessing doc-001 or doc-002
+            returnWrongDimsOnDoc3.set(false);
+            EmbeddingBackfillService service3 = new EmbeddingBackfillService(repo, embedService, h2Ds);
+            EmbeddingBackfillService.BackfillStatus completed = service3.runBackfill(10, false);
+            assertEquals("COMPLETED", completed.status());
+            assertEquals("doc-003", completed.lastProcessedId());
+            assertEquals(0L, completed.remainingPendingCount());
+            assertEquals(4L, repo.countMatchingEmbeddedDocuments("nomic-embed-text", 768));
+            assertEquals(1, docCalls.get("doc-001").get());
+            assertEquals(2, docCalls.get("doc-002").get());
+        } finally {
+            Thread.interrupted();
+            mockOllama.stop(0);
+        }
+    }
+
+    private static String classifyPrompt(String requestBody) {
+        if (requestBody.contains("Privacy Spec")) return "doc-001";
+        if (requestBody.contains("WireGuard Tunnel")) return "doc-002";
+        if (requestBody.contains("pgvector Index")) return "doc-003";
+        if (requestBody.contains("Already Embedded")) return "doc-004";
+        if (requestBody.contains("Permanent Fail Doc")) return "doc-005";
+        if (requestBody.contains("Healthy Late Doc")) return "doc-006";
+        return "readiness";
     }
 }

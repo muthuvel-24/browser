@@ -159,11 +159,26 @@ export function useIpc(): IpcState & {
   vpnSelectProfile: () => Promise<{
     canceled: boolean;
     error?: string;
+    activeSwitchBlocked?: boolean;
+    message?: string;
     profiles: VpnProfileSummary[];
     activeProfileId: string | null;
+    status?: VpnStatus;
   }>;
-  vpnSetActiveProfile: (profileId: string) => Promise<void>;
-  vpnRemoveProfile: (profileId: string) => Promise<void>;
+  vpnSetActiveProfile: (profileId: string) => Promise<{
+    ok?: boolean;
+    error?: string;
+    profiles: VpnProfileSummary[];
+    activeProfileId: string | null;
+    status?: VpnStatus;
+  }>;
+  vpnRemoveProfile: (profileId: string) => Promise<{
+    ok?: boolean;
+    error?: string;
+    profiles: VpnProfileSummary[];
+    activeProfileId: string | null;
+    status?: VpnStatus;
+  }>;
   proxyEnable: (config?: { protocol?: 'http' | 'https' | 'socks5'; host?: string; port?: number; region?: VpnRegion }) => Promise<VpnStatus | undefined>;
   proxyDisable: () => Promise<VpnStatus | undefined>;
   restoreTab: (tabId: string) => void;
@@ -248,6 +263,9 @@ export function useIpc(): IpcState & {
 
     const unsubVpn = api.onVpnStatusChanged((status) => {
       setVpnStatus(status);
+      if (status?.selectedProfile?.id) {
+        setActiveVpnProfileId(status.selectedProfile.id);
+      }
     });
 
     const unsubAdBlock = api.onAdBlockStatsUpdated((stats) => {
@@ -606,9 +624,17 @@ export function useIpc(): IpcState & {
       if (res) {
         setVpnProfiles(res.profiles || []);
         setActiveVpnProfileId(res.activeProfileId ?? null);
+        if (res.status) setVpnStatus(res.status);
       }
+      return res;
     }
-  }, []);
+    return {
+      ok: false,
+      error: 'WireGuard profile management is available in the desktop Electron app.',
+      profiles: vpnProfiles,
+      activeProfileId: activeVpnProfileId,
+    };
+  }, [vpnProfiles, activeVpnProfileId]);
 
   const vpnRemoveProfile = useCallback(async (profileId: string) => {
     const api = getApi();
@@ -617,9 +643,17 @@ export function useIpc(): IpcState & {
       if (res) {
         setVpnProfiles(res.profiles || []);
         setActiveVpnProfileId(res.activeProfileId ?? null);
+        if (res.status) setVpnStatus(res.status);
       }
+      return res;
     }
-  }, []);
+    return {
+      ok: false,
+      error: 'WireGuard profile management is available in the desktop Electron app.',
+      profiles: vpnProfiles,
+      activeProfileId: activeVpnProfileId,
+    };
+  }, [vpnProfiles, activeVpnProfileId]);
 
   const vpnEnable = useCallback(async (arg?: VpnRegion | { region?: VpnRegion; profileId?: string }) => {
     const api = getApi();
@@ -627,7 +661,12 @@ export function useIpc(): IpcState & {
     if (api) {
       try {
         const newStatus = await api.vpnEnable(arg as any);
-        if (newStatus) setVpnStatus(newStatus);
+        if (newStatus) {
+          setVpnStatus(newStatus);
+          if (newStatus.selectedProfile?.id) {
+            setActiveVpnProfileId(newStatus.selectedProfile.id);
+          }
+        }
         return newStatus;
       } catch {
         const failStatus: VpnStatus = { enabled: false, region: targetRegion, state: 'error', endpoint: 'Not configured', message: 'VPN setup failed.' };

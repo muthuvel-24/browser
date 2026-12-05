@@ -154,17 +154,22 @@ const muthuAPI = {
 
   /** Select an active stored WireGuard profile ID. */
   vpnSetActiveProfile: (profileId: string): Promise<{
+    ok?: boolean;
     error?: string;
     profiles: import('../main/types').VpnProfileSummary[];
     activeProfileId: string | null;
+    status?: import('../main/types').VpnStatus;
   }> => {
     return ipcRenderer.invoke(IPC.VPN_SET_ACTIVE_PROFILE, profileId);
   },
 
   /** Remove a stored WireGuard profile and tear down its service if active. */
   vpnRemoveProfile: (profileId: string): Promise<{
+    ok?: boolean;
+    error?: string;
     profiles: import('../main/types').VpnProfileSummary[];
     activeProfileId: string | null;
+    status?: import('../main/types').VpnStatus;
   }> => {
     return ipcRenderer.invoke(IPC.VPN_REMOVE_PROFILE, profileId);
   },

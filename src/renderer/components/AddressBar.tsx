@@ -149,6 +149,7 @@ const AddressBar: React.FC<AddressBarProps> = ({
     if (!vpnStatus || (!vpnStatus.enabled && vpnStatus.state === 'disconnected')) return 'Network: Direct';
     if (vpnStatus.state === 'error') return 'Proxy/VPN: Error';
     if (vpnStatus.state === 'connecting') return 'Verifying...';
+    if (vpnStatus.state === 'disconnecting') return 'Disconnecting...';
     if (vpnStatus.mode === 'https-proxy') return 'HTTPS Proxy';
     if (vpnStatus.mode === 'http-proxy') return 'HTTP Proxy';
     if (vpnStatus.mode === 'socks5-proxy') return 'SOCKS5 Proxy';

@@ -144,6 +144,11 @@ public class EmbeddingService {
                 vector[i] = (float) v;
             }
             return new EmbeddingProbeOutcome(Optional.of(vector), actualDims, false, null);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            log.debug("Embedding generation interrupted ({}): {}", endpoint, ie.getMessage());
+            return new EmbeddingProbeOutcome(Optional.empty(), null, false,
+                    "Embedding request interrupted");
         } catch (Exception e) {
             log.debug("Embedding generation unavailable ({}): {}", endpoint, e.getMessage());
             return new EmbeddingProbeOutcome(Optional.empty(), null, false,
@@ -187,6 +192,10 @@ public class EmbeddingService {
                     }
                 }
             }
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return new EmbeddingReadiness(true, false, false, expectedDimensions, null, false,
+                    provider, model, "Embedding readiness check interrupted");
         } catch (Exception e) {
             return new EmbeddingReadiness(true, false, false, expectedDimensions, null, false,
                     provider, model, "Embedding provider unreachable at " + endpoint);

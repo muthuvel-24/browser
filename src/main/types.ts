@@ -76,7 +76,12 @@ export type NetworkMode =
   | 'openvpn-vpn';
 
 /** Connection state (never 'connected' unless verified through active session/tunnel) */
-export type VpnConnectionState = 'connected' | 'disconnected' | 'connecting' | 'error';
+export type VpnConnectionState =
+  | 'connected'
+  | 'disconnected'
+  | 'connecting'
+  | 'disconnecting'
+  | 'error';
 
 /** WireGuard configuration profile metadata (secrets never exposed to renderer) */
 export interface VpnProfileSummary {
