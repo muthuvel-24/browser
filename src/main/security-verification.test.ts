@@ -1506,6 +1506,8 @@ async function runAllTests(): Promise<void> {
       additionalSearchPaths: [fakeBin],
       handshakeTimeoutMs: 2000,
       stopTimeoutMs: 1500,
+      openVpnRouteChecker: async () => ({ routed: true, interfaceName: 'tun0', gateway: '10.8.0.1' }),
+      connectivityChecker: async () => ({ ok: true, egressIp: '198.51.100.77', tunnelRouted: true, detail: 'Tunnel egress IP 198.51.100.77' }),
       spawnProcess: (_bin, _args, opts) =>
         child_process.spawn(
           process.execPath,
@@ -1534,6 +1536,8 @@ async function runAllTests(): Promise<void> {
       additionalSearchPaths: [fakeBin],
       handshakeTimeoutMs: 500,
       stopTimeoutMs: 120,
+      openVpnRouteChecker: async () => ({ routed: true, interfaceName: 'tun0', gateway: '10.8.0.1' }),
+      connectivityChecker: async () => ({ ok: true, egressIp: '198.51.100.78', tunnelRouted: true, detail: 'Tunnel egress IP 198.51.100.78' }),
       spawnProcess: () => {
         setTimeout(() => {
           ((stubbornChild as any).stdout as EventEmitter).emit('data', Buffer.from('Initialization Sequence Completed\n'));
@@ -1560,6 +1564,400 @@ async function runAllTests(): Promise<void> {
       '[Defect 3 IPC] main.ts and useIpc.ts propagate structured errors and keep active profile synced with tunnel status');
   } finally {
     fs.rmSync(vpnBugRoot, { recursive: true, force: true });
+  }
+
+  // ─── 17. Follow-up Audit: Fail-Closed SCM Queries, Genuine OpenVPN Verification & Failed-Start Cleanup ──
+  console.log('\n--- 17. Follow-up Audit: SCM Query Failures, Genuine OpenVPN Checks & Failed-Start Cleanup ---');
+  const auditRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'muthu-audit-vpn-'));
+  try {
+    const fakeBin = path.join(auditRoot, 'bin');
+    const dropDirAudit = path.join(auditRoot, 'drop');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    fs.mkdirSync(dropDirAudit, { recursive: true });
+    fs.writeFileSync(path.join(fakeBin, process.platform === 'win32' ? 'wireguard.exe' : 'wireguard'), 'stub');
+    fs.writeFileSync(path.join(fakeBin, process.platform === 'win32' ? 'wg.exe' : 'wg'), 'stub');
+    fs.writeFileSync(path.join(fakeBin, process.platform === 'win32' ? 'openvpn.exe' : 'openvpn'), 'stub');
+
+    const wgAuditConf = path.join(dropDirAudit, 'audit-wg.conf');
+    const wgAuditAltConf = path.join(dropDirAudit, 'audit-alt.conf');
+    const ovpnAuditConf = path.join(dropDirAudit, 'audit.ovpn');
+    fs.writeFileSync(wgAuditConf, validConf.replace('198.51.100.99:51820', '198.51.100.55:51820'), 'utf8');
+    fs.writeFileSync(wgAuditAltConf, validConf.replace('198.51.100.99:51820', '198.51.100.56:51820'), 'utf8');
+    fs.writeFileSync(ovpnAuditConf, 'client\ndev tun\nproto udp\nremote 198.51.100.66 1194\n', 'utf8');
+
+    // A) WireGuard disconnect fail-closed on generic SCM query error, timeout, uninstall+query failure, and recovery retry
+    let scmMode: 'absent' | 'running' | 'generic-error' | 'timeout' = 'absent';
+    let failUninstallCmd = false;
+    const wgScmCtrl = new VpnController({
+      profilesDir: path.join(auditRoot, 'wg-scm-profiles'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 500,
+      serviceTimeoutMs: 500,
+      stopTimeoutMs: 120,
+      connectivityChecker: async () => ({ ok: true, detail: 'Egress 198.51.100.55' }),
+      execCommand: async (file, args) => {
+        if (args[0] === '/installtunnelservice') {
+          scmMode = 'running';
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (args[0] === '/uninstalltunnelservice') {
+          if (failUninstallCmd) {
+            return { code: 1, stdout: '', stderr: 'Uninstall RPC error' };
+          }
+          if (scmMode === 'running') scmMode = 'absent';
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if ((file.endsWith('sc.exe') || file.endsWith('sc')) && args[0] === 'query') {
+          if (scmMode === 'absent') {
+            return { code: 1060, stdout: 'FAILED 1060: The specified service does not exist as an installed service.', stderr: '' };
+          }
+          if (scmMode === 'running') {
+            return { code: 0, stdout: 'STATE              : 4  RUNNING', stderr: '' };
+          }
+          if (scmMode === 'timeout') {
+            return { code: 1, stdout: '', stderr: 'Command timed out after 3000ms', timedOut: true };
+          }
+          return { code: 1, stdout: '', stderr: 'OpenSCManager FAILED 1722: The RPC server is unavailable.' };
+        }
+        if ((file.endsWith('sc.exe') || file.endsWith('sc')) && (args[0] === 'stop' || args[0] === 'delete')) {
+          if (failUninstallCmd) {
+            return { code: 1722, stdout: '', stderr: 'OpenSCManager FAILED 1722' };
+          }
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (file.includes('wg')) {
+          return { code: 0, stdout: `iface\n${validPublicKey}\t(none)\t198.51.100.55:51820\t0.0.0.0/0\t1730000000\t100\t200\t25`, stderr: '' };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    });
+
+    const pMain = wgScmCtrl.importProfile(wgAuditConf).profile;
+    const pAlt = wgScmCtrl.importProfile(wgAuditAltConf).profile;
+    wgScmCtrl.setActiveProfile(pMain.id);
+
+    // 1. Uninstall succeeds and follow-up query confirms absent (1060)
+    await wgScmCtrl.connectVpn('us-east', { profileId: pMain.id });
+    const cleanDisc = await wgScmCtrl.disconnectVpn();
+    assert(cleanDisc.mode === 'direct' && cleanDisc.state === 'disconnected' &&
+           cleanDisc.serviceState === 'not-installed' && cleanDisc.serviceInstalled === false,
+      '[Audit 1] Confirmed 1060 service absence transitions cleanly to direct/disconnected');
+
+    // 2. sc.exe query returns generic non-zero error -> MUST NOT fake direct/disconnected
+    await wgScmCtrl.connectVpn('us-east', { profileId: pMain.id });
+    scmMode = 'generic-error';
+    const errQueryDisc = await wgScmCtrl.disconnectVpn();
+    assert(errQueryDisc.mode === 'vpn' && errQueryDisc.state === 'error' &&
+           errQueryDisc.serviceState === 'error' && errQueryDisc.serviceInstalled === true &&
+           errQueryDisc.selectedProfile?.id === pMain.id && errQueryDisc.tunnelInfo.serviceName === pMain.serviceName,
+      '[Audit 1] Generic non-zero sc.exe query failure withholds direct/disconnected and preserves active metadata');
+    assert(wgScmCtrl.hasActiveTunnelSession(), '[Audit 1] Active session remains locked when SCM query fails');
+
+    // Profile switching and setDirect remain blocked while unverified
+    let blockedSwitchOnQueryErr = false;
+    try { wgScmCtrl.setActiveProfile(pAlt.id); } catch { blockedSwitchOnQueryErr = true; }
+    assert(blockedSwitchOnQueryErr, '[Audit 1] Blocks profile switch while disconnect verification is uncertain');
+    const directBlockedOnErr = await wgScmCtrl.setDirect();
+    assert(directBlockedOnErr.mode === 'vpn' && directBlockedOnErr.state === 'error',
+      '[Audit 1] setDirect() refuses direct mode while SCM query fails');
+
+    // 3. Repeated disconnect after unknown/error -> SCM recovers -> succeeds cleanly
+    scmMode = 'absent';
+    const recoveredDisc = await wgScmCtrl.disconnectVpn();
+    assert(recoveredDisc.mode === 'direct' && recoveredDisc.state === 'disconnected' &&
+           recoveredDisc.serviceInstalled === false && !wgScmCtrl.hasActiveTunnelSession(),
+      '[Audit 1] Retry disconnect after SCM recovery transitions cleanly to direct/disconnected');
+
+    // 4. Service query times out -> MUST NOT fake direct/disconnected
+    await wgScmCtrl.connectVpn('us-east', { profileId: pMain.id });
+    scmMode = 'timeout';
+    const timeoutDisc = await wgScmCtrl.disconnectVpn();
+    assert(timeoutDisc.mode === 'vpn' && timeoutDisc.state === 'error' &&
+           timeoutDisc.serviceState === 'error' && timeoutDisc.serviceInstalled === true &&
+           (timeoutDisc.message || '').toLowerCase().includes('timed out'),
+      '[Audit 1] Timed-out sc.exe query treated as unverified; direct/disconnected withheld');
+
+    // 5. Uninstall fails AND follow-up query fails -> preserves error, active details, allows retry once recovered
+    failUninstallCmd = true;
+    scmMode = 'generic-error';
+    const bothFailDisc = await wgScmCtrl.disconnectVpn();
+    assert(bothFailDisc.mode === 'vpn' && bothFailDisc.state === 'error' &&
+           bothFailDisc.serviceInstalled === true && bothFailDisc.selectedProfile?.id === pMain.id,
+      '[Audit 1] Uninstall failure + query failure keeps vpn/error and preserves profile');
+    failUninstallCmd = false;
+    scmMode = 'absent';
+    const retryAfterBothFail = await wgScmCtrl.disconnectVpn();
+    assert(retryAfterBothFail.mode === 'direct' && retryAfterBothFail.state === 'disconnected',
+      '[Audit 1] Safe retry disconnects cleanly once uninstall and SCM query succeed');
+
+    // B) Genuine OpenVPN connection verification (Defect 2)
+    function makeFakeProc(behavior: {
+      initText?: string;
+      initDelayMs?: number;
+      exitCodeOnSigterm?: number | null;
+      exitCodeOnSigkill?: number | null;
+      delayExitMs?: number;
+      earlyExitCode?: number | null;
+      killReturnsFalse?: boolean;
+      killThrows?: boolean;
+    }): { proc: child_process.ChildProcess; calls: string[] } {
+      const ee = new EventEmitter() as any;
+      const calls: string[] = [];
+      ee.pid = Math.floor(Math.random() * 50000) + 10000;
+      ee.exitCode = null;
+      ee.signalCode = null;
+      ee.killed = false;
+      ee.stdout = new EventEmitter();
+      ee.stderr = new EventEmitter();
+      ee.kill = (sig?: NodeJS.Signals) => {
+        calls.push(sig || 'SIGTERM');
+        if (behavior.killThrows) {
+          throw new Error('EPERM: cannot signal OpenVPN process');
+        }
+        if (behavior.killReturnsFalse) {
+          return false;
+        }
+        if (sig === 'SIGKILL') {
+          if (behavior.exitCodeOnSigkill !== null) {
+            const code = behavior.exitCodeOnSigkill ?? 137;
+            setTimeout(() => {
+              ee.exitCode = code;
+              ee.signalCode = 'SIGKILL';
+              ee.emit('exit', code, 'SIGKILL');
+            }, 10);
+          }
+          return true;
+        }
+        if (behavior.exitCodeOnSigterm !== null) {
+          const code = behavior.exitCodeOnSigterm ?? 0;
+          setTimeout(() => {
+            ee.exitCode = code;
+            ee.signalCode = 'SIGTERM';
+            ee.emit('exit', code, 'SIGTERM');
+          }, behavior.delayExitMs ?? 15);
+        }
+        return true;
+      };
+      if (behavior.initText !== undefined) {
+        const initText = behavior.initText;
+        setTimeout(() => {
+          ee.stdout.emit('data', Buffer.from(initText));
+        }, behavior.initDelayMs ?? 15);
+      }
+      if (behavior.earlyExitCode !== undefined && behavior.earlyExitCode !== null) {
+        setTimeout(() => {
+          ee.exitCode = behavior.earlyExitCode;
+          ee.emit('exit', behavior.earlyExitCode, null);
+        }, 25);
+      }
+      return { proc: ee as child_process.ChildProcess, calls };
+    }
+
+    // 1. Initialization succeeds AND tunnel route + connectivity succeed
+    const f1 = makeFakeProc({ initText: 'TUN/TAP device tun0 opened\nInitialization Sequence Completed\n' });
+    const ovpnOk = new VpnController({
+      profilesDir: path.join(auditRoot, 'ovpn-ok'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 400,
+      stopTimeoutMs: 120,
+      baselineIpChecker: async () => '203.0.113.5',
+      openVpnRouteChecker: async () => ({ routed: true, interfaceName: 'tun0', gateway: '10.8.0.1' }),
+      connectivityChecker: async () => ({ ok: true, egressIp: '198.51.100.66', detail: 'Tunnel egress IP 198.51.100.66' }),
+      spawnProcess: () => f1.proc,
+    });
+    const rOk = await ovpnOk.connectVpn('us-east', { protocol: 'openvpn', configPath: ovpnAuditConf });
+    assert(rOk.state === 'connected' && rOk.verified === true &&
+           rOk.handshakeVerified === true && rOk.connectivityVerified === true,
+      '[Audit 2] OpenVPN connects only after init + tunnel route + connectivity verification');
+    await ovpnOk.disconnectVpn();
+
+    // 2. Initialization succeeds, BUT outbound connectivity fails -> cleans up & error
+    const f2 = makeFakeProc({ initText: 'TUN/TAP device tun0 opened\nInitialization Sequence Completed\n', exitCodeOnSigterm: 0 });
+    const ovpnNoEgress = new VpnController({
+      profilesDir: path.join(auditRoot, 'ovpn-no-egress'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 400,
+      stopTimeoutMs: 120,
+      openVpnRouteChecker: async () => ({ routed: true, interfaceName: 'tun0' }),
+      connectivityChecker: async () => ({ ok: false, detail: 'DNS/HTTPS unreachable inside tunnel' }),
+      spawnProcess: () => f2.proc,
+    });
+    const rNoEgress = await ovpnNoEgress.connectVpn('us-east', { protocol: 'openvpn', configPath: ovpnAuditConf });
+    assert(rNoEgress.state === 'error' && rNoEgress.verified === false &&
+           rNoEgress.connectivityVerified === false && f2.calls.includes('SIGTERM') && !ovpnNoEgress.hasActiveTunnelSession(),
+      '[Audit 2] Init without working outbound connectivity fails closed and cleans up child process');
+
+    // 3. Internet probe succeeds, BUT tunnel route is NOT confirmed -> rejects!
+    const f3 = makeFakeProc({ initText: 'Initialization Sequence Completed\n', exitCodeOnSigterm: 0 });
+    const ovpnNoRoute = new VpnController({
+      profilesDir: path.join(auditRoot, 'ovpn-no-route'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 400,
+      stopTimeoutMs: 120,
+      openVpnRouteChecker: async () => ({ routed: false, detail: 'No TUN default route installed' }),
+      connectivityChecker: async () => ({ ok: true, egressIp: '203.0.113.5', detail: 'Direct ISP 203.0.113.5' }),
+      spawnProcess: () => f3.proc,
+    });
+    const rNoRoute = await ovpnNoRoute.connectVpn('us-east', { protocol: 'openvpn', configPath: ovpnAuditConf });
+    assert(rNoRoute.state === 'error' && rNoRoute.verified === false && rNoRoute.connectivityVerified === false && f3.calls.includes('SIGTERM'),
+      '[Audit 2] Init with unconfirmed tunnel route fails even when direct internet exists');
+
+    // 3b. Bypass detection: route checker absent + egress IP equals direct pre-VPN baseline IP
+    const f3b = makeFakeProc({ initText: 'Initialization Sequence Completed\n', exitCodeOnSigterm: 0 });
+    const ovpnSameIp = new VpnController({
+      profilesDir: path.join(auditRoot, 'ovpn-same-ip'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 400,
+      stopTimeoutMs: 120,
+      baselineIpChecker: async () => '203.0.113.9',
+      openVpnRouteChecker: async () => ({ routed: true, interfaceName: 'tun0' }),
+      connectivityChecker: async () => ({ ok: true, egressIp: '203.0.113.9', detail: 'Tunnel egress IP 203.0.113.9' }),
+      spawnProcess: () => f3b.proc,
+    });
+    const rSameIp = await ovpnSameIp.connectVpn('us-east', { protocol: 'openvpn', configPath: ovpnAuditConf });
+    assert(rSameIp.state === 'error' && rSameIp.verified === false && rSameIp.connectivityVerified === false,
+      '[Audit 2] Rejects OpenVPN tunnel when egress IP equals pre-VPN direct IP (bypass detected)');
+
+    // 4. AUTH_FAILED & TLS Error & Timeout & Early exit
+    const fAuth = makeFakeProc({ initText: 'AUTH_FAILED, peer rejected credentials\n', exitCodeOnSigterm: 0 });
+    const ovpnAuth = new VpnController({
+      profilesDir: path.join(auditRoot, 'ovpn-auth'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 400,
+      stopTimeoutMs: 120,
+      spawnProcess: () => fAuth.proc,
+    });
+    const rAuth = await ovpnAuth.connectVpn('us-east', { protocol: 'openvpn', configPath: ovpnAuditConf });
+    assert(rAuth.state === 'error' && rAuth.verified === false && (rAuth.message || '').includes('AUTH_FAILED') && fAuth.calls.includes('SIGTERM'),
+      '[Audit 2] OpenVPN AUTH_FAILED sets error and awaits cleanup');
+
+    const fTls = makeFakeProc({ initText: 'TLS Error: TLS key negotiation failed to occur within 60 seconds\n', exitCodeOnSigterm: 0 });
+    const ovpnTls = new VpnController({
+      profilesDir: path.join(auditRoot, 'ovpn-tls'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 400,
+      stopTimeoutMs: 120,
+      spawnProcess: () => fTls.proc,
+    });
+    const rTls = await ovpnTls.connectVpn('us-east', { protocol: 'openvpn', configPath: ovpnAuditConf });
+    assert(rTls.state === 'error' && rTls.verified === false && (rTls.message || '').includes('TLS Error') && fTls.calls.includes('SIGTERM'),
+      '[Audit 2] OpenVPN TLS Error sets error and awaits cleanup');
+
+    const fTimeout = makeFakeProc({ exitCodeOnSigterm: 0 });
+    const ovpnTimeout = new VpnController({
+      profilesDir: path.join(auditRoot, 'ovpn-timeout'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 90,
+      stopTimeoutMs: 120,
+      spawnProcess: () => fTimeout.proc,
+    });
+    const rTimeout = await ovpnTimeout.connectVpn('us-east', { protocol: 'openvpn', configPath: ovpnAuditConf });
+    assert(rTimeout.state === 'error' && rTimeout.verified === false &&
+           (rTimeout.message || '').toLowerCase().includes('timed out') && fTimeout.calls.includes('SIGTERM'),
+      '[Audit 2] OpenVPN initialization timeout cleans up child process');
+
+    const fEarlyExit = makeFakeProc({ earlyExitCode: 1 });
+    const ovpnEarlyExit = new VpnController({
+      profilesDir: path.join(auditRoot, 'ovpn-early'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 400,
+      stopTimeoutMs: 120,
+      spawnProcess: () => fEarlyExit.proc,
+    });
+    const rEarly = await ovpnEarlyExit.connectVpn('us-east', { protocol: 'openvpn', configPath: ovpnAuditConf });
+    assert(rEarly.state === 'error' && rEarly.verified === false && !ovpnEarlyExit.hasActiveTunnelSession(),
+      '[Audit 2] Early OpenVPN process exit fails closed cleanly');
+
+    // C) OpenVPN failed-start process cleanup (Defect 3)
+    // 1. Delayed exit after SIGTERM -> waits for actual exit BEFORE resolving
+    const fDelayed = makeFakeProc({ initText: 'AUTH_FAILED\n', exitCodeOnSigterm: 0, delayExitMs: 95 });
+    const ovpnDelayed = new VpnController({
+      profilesDir: path.join(auditRoot, 'ovpn-delayed'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 400,
+      stopTimeoutMs: 250,
+      spawnProcess: () => fDelayed.proc,
+    });
+    await ovpnDelayed.connectVpn('us-east', { protocol: 'openvpn', configPath: ovpnAuditConf });
+    assert((fDelayed.proc as any).exitCode === 0 && !ovpnDelayed.hasActiveTunnelSession(),
+      '[Audit 3] Failed-start awaits delayed SIGTERM exit before clearing process reference');
+
+    // 2. Ignores SIGTERM -> requires SIGKILL -> cleans cleanly
+    const fSigkill = makeFakeProc({ initText: 'AUTH_FAILED\n', exitCodeOnSigterm: null, exitCodeOnSigkill: 137 });
+    const ovpnSigkill = new VpnController({
+      profilesDir: path.join(auditRoot, 'ovpn-sigkill'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 400,
+      stopTimeoutMs: 90,
+      spawnProcess: () => fSigkill.proc,
+    });
+    const rSigkill = await ovpnSigkill.connectVpn('us-east', { protocol: 'openvpn', configPath: ovpnAuditConf });
+    assert(fSigkill.calls.includes('SIGTERM') && fSigkill.calls.includes('SIGKILL') &&
+           (fSigkill.proc as any).exitCode === 137 && !ovpnSigkill.hasActiveTunnelSession() && rSigkill.serviceRunning === false,
+      '[Audit 3] Failed-start escalates from SIGTERM to SIGKILL and waits for termination');
+
+    // 3. Refuses both SIGTERM & SIGKILL -> retains active process reference & blocks reconnect/direct, then retry succeeds once exited
+    let allowExitOnRetry = false;
+    const fRefuse = makeFakeProc({ initText: 'AUTH_FAILED\n', exitCodeOnSigterm: null, exitCodeOnSigkill: null });
+    const origKillRefuse = (fRefuse.proc as any).kill;
+    (fRefuse.proc as any).kill = (sig?: NodeJS.Signals) => {
+      if (allowExitOnRetry) {
+        setTimeout(() => {
+          (fRefuse.proc as any).exitCode = 0;
+          (fRefuse.proc as any).emit('exit', 0, sig || 'SIGTERM');
+        }, 10);
+        return true;
+      }
+      return origKillRefuse(sig);
+    };
+    const ovpnRefuse = new VpnController({
+      profilesDir: path.join(auditRoot, 'ovpn-refuse'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 400,
+      stopTimeoutMs: 90,
+      spawnProcess: () => fRefuse.proc,
+    });
+    const rRefuse = await ovpnRefuse.connectVpn('us-east', { protocol: 'openvpn', configPath: ovpnAuditConf });
+    assert(rRefuse.state === 'error' && rRefuse.mode === 'vpn' && rRefuse.serviceRunning === true && ovpnRefuse.hasActiveTunnelSession(),
+      '[Audit 3] Unterminated failed-start retains active process reference and serviceRunning=true');
+    const blockedDirect = await ovpnRefuse.setDirect();
+    assert(blockedDirect.mode === 'vpn' && blockedDirect.state === 'error' && ovpnRefuse.hasActiveTunnelSession(),
+      '[Audit 3] Prevents direct-mode transition while failed-start OpenVPN process may still be active');
+
+    // Second disconnect retries safely and unlocks once process terminates
+    allowExitOnRetry = true;
+    const secondRetry = await ovpnRefuse.disconnectVpn();
+    assert(secondRetry.mode === 'direct' && secondRetry.state === 'disconnected' && !ovpnRefuse.hasActiveTunnelSession(),
+      '[Audit 3] Second disconnect retries termination safely and unlocks direct mode');
+
+    // 4. kill() returns false -> retains process ref & error state
+    const fKillFalse = makeFakeProc({ initText: 'AUTH_FAILED\n', killReturnsFalse: true });
+    const ovpnKillFalse = new VpnController({
+      profilesDir: path.join(auditRoot, 'ovpn-kill-false'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 400,
+      stopTimeoutMs: 90,
+      spawnProcess: () => fKillFalse.proc,
+    });
+    const rKillFalse = await ovpnKillFalse.connectVpn('us-east', { protocol: 'openvpn', configPath: ovpnAuditConf });
+    assert(rKillFalse.state === 'error' && rKillFalse.mode === 'vpn' && rKillFalse.serviceRunning === true && ovpnKillFalse.hasActiveTunnelSession(),
+      '[Audit 3] kill() returning false retains process tracking and blocks direct fallback');
+
+    // 5. kill() throws -> catches cleanly, retains process ref & error state
+    const fKillThrow = makeFakeProc({ initText: 'AUTH_FAILED\n', killThrows: true });
+    const ovpnKillThrow = new VpnController({
+      profilesDir: path.join(auditRoot, 'ovpn-kill-throw'),
+      additionalSearchPaths: [fakeBin],
+      handshakeTimeoutMs: 400,
+      stopTimeoutMs: 90,
+      spawnProcess: () => fKillThrow.proc,
+    });
+    const rKillThrow = await ovpnKillThrow.connectVpn('us-east', { protocol: 'openvpn', configPath: ovpnAuditConf });
+    assert(rKillThrow.state === 'error' && rKillThrow.mode === 'vpn' && rKillThrow.serviceRunning === true &&
+           (rKillThrow.message || '').includes('EPERM') && ovpnKillThrow.hasActiveTunnelSession(),
+      '[Audit 3] kill() throwing preserves active process tracking without crashing');
+  } finally {
+    fs.rmSync(auditRoot, { recursive: true, force: true });
   }
 
   console.log(`\n📊 Comprehensive Verification Summary: ${passed} Passed, ${failed} Failed.`);

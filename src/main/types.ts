@@ -106,6 +106,7 @@ export type VpnServiceState =
   | 'running'
   | 'stopping'
   | 'stopped'
+  | 'unknown'
   | 'error';
 
 /** Network privacy / proxy status sent to the renderer */

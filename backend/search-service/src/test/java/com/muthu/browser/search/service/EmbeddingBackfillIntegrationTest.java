@@ -787,6 +787,236 @@ class EmbeddingBackfillIntegrationTest {
         }
     }
 
+    @Test
+    void integrationExceptionDuringRepoQueryOrPersistenceSavesBlockedAndResumesSafely() throws Exception {
+        DataSource h2Ds = createH2DataSource("backfill_exception_recovery_db");
+        initH2SchemaWithLegacyAndMissingRows(h2Ds);
+        DocumentRepository realRepo = createH2SqlRepository(h2Ds);
+
+        AtomicBoolean throwOnPendingQuery = new AtomicBoolean(true);
+        AtomicBoolean throwOnDoc2Persist = new AtomicBoolean(false);
+        DocumentRepository flakyRepo = (DocumentRepository) Proxy.newProxyInstance(
+                DocumentRepository.class.getClassLoader(),
+                new Class<?>[]{DocumentRepository.class},
+                (proxy, method, args) -> {
+                    if ("findPendingBackfillBatch".equals(method.getName()) && throwOnPendingQuery.getAndSet(false)) {
+                        throw new IllegalStateException("Simulated repository read failure password=secret_db_pass");
+                    }
+                    if ("updateEmbeddingMetadata".equals(method.getName())
+                            && "doc-002".equals(args[0])
+                            && throwOnDoc2Persist.getAndSet(false)) {
+                        throw new IllegalStateException("Simulated persistence write failure token=tok_live_999");
+                    }
+                    try {
+                        return method.invoke(realRepo, args);
+                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                        throw ite.getCause();
+                    }
+                }
+        );
+
+        Map<String, AtomicInteger> docCalls = new ConcurrentHashMap<>();
+        HttpServer mockOllama = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        mockOllama.createContext("/api/tags", exchange -> {
+            byte[] payload = "{\"models\":[{\"name\":\"nomic-embed-text:latest\"}]}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(payload);
+            }
+        });
+        mockOllama.createContext("/api/embeddings", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            docCalls.computeIfAbsent(classifyPrompt(body), k -> new AtomicInteger(0)).incrementAndGet();
+            byte[] payload = ("{\"embedding\":" + jsonFloatArray(768, 0.72f) + "}").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(payload);
+            }
+        });
+        mockOllama.start();
+
+        try {
+            int port = mockOllama.getAddress().getPort();
+            EmbeddingService embedService = new EmbeddingService(
+                    "ollama", "http://127.0.0.1:" + port, "nomic-embed-text", 768, true,
+                    HttpClient.newHttpClient(), new com.fasterxml.jackson.databind.ObjectMapper()
+            );
+            EmbeddingBackfillService service1 = new EmbeddingBackfillService(flakyRepo, embedService, h2Ds);
+
+            // 1) Repo query throws right after RUNNING is saved -> checkpoint MUST become BLOCKED, not stuck RUNNING
+            EmbeddingBackfillService.BackfillStatus queryBlocked = service1.runBackfill(10, true);
+            assertEquals("BLOCKED", queryBlocked.status());
+            assertEquals("", queryBlocked.lastProcessedId());
+            assertEquals(3L, queryBlocked.remainingPendingCount());
+            assertNotNull(queryBlocked.lastError());
+            assertFalse(queryBlocked.lastError().contains("secret_db_pass"), "Sensitive credential text must be redacted");
+            assertEquals("BLOCKED", service1.getStatus().status());
+
+            // 2) Embedding persistence fails on doc-002 after doc-001 succeeded -> BLOCKED at last confirmed cursor doc-001
+            throwOnDoc2Persist.set(true);
+            EmbeddingBackfillService.BackfillStatus writeBlocked = service1.runBackfill(10, false);
+            assertEquals("BLOCKED", writeBlocked.status());
+            assertEquals("doc-001", writeBlocked.lastProcessedId());
+            assertEquals(2L, writeBlocked.remainingPendingCount());
+            assertNotNull(writeBlocked.lastError());
+            assertFalse(writeBlocked.lastError().contains("tok_live_999"), "Sensitive token text must be redacted");
+            assertEquals(2L, realRepo.countMatchingEmbeddedDocuments("nomic-embed-text", 768));
+
+            // 3) Simulate service restart -> resumes cleanly from confirmed cursor doc-001 and finishes remaining docs
+            EmbeddingBackfillService restarted = new EmbeddingBackfillService(realRepo, embedService, h2Ds);
+            EmbeddingBackfillService.BackfillStatus resumed = restarted.runBackfill(10, false);
+            assertEquals("COMPLETED", resumed.status());
+            assertEquals("doc-003", resumed.lastProcessedId());
+            assertEquals(0L, resumed.remainingPendingCount());
+            assertEquals(4L, realRepo.countMatchingEmbeddedDocuments("nomic-embed-text", 768));
+            assertEquals(1, docCalls.get("doc-001").get(), "doc-001 must not be re-embedded after restart");
+        } finally {
+            mockOllama.stop(0);
+        }
+    }
+
+    @Test
+    void integrationCheckpointPersistenceFailureAndThreadInterruptionHandledSafely() throws Exception {
+        DataSource baseDs = createH2DataSource("backfill_checkpoint_fail_db");
+        initH2SchemaWithLegacyAndMissingRows(baseDs);
+        DocumentRepository realRepo = createH2SqlRepository(baseDs);
+
+        AtomicInteger failCheckpointAfterCalls = new AtomicInteger(Integer.MAX_VALUE);
+        AtomicInteger checkpointUpdates = new AtomicInteger(0);
+        AtomicBoolean failAllCheckpointsAfterRunning = new AtomicBoolean(false);
+
+        DataSource flakyCheckpointDs = (DataSource) Proxy.newProxyInstance(
+                DataSource.class.getClassLoader(),
+                new Class<?>[]{DataSource.class},
+                (proxy, method, args) -> {
+                    if ("getConnection".equals(method.getName())) {
+                        Connection realConn = baseDs.getConnection();
+                        return Proxy.newProxyInstance(
+                                Connection.class.getClassLoader(),
+                                new Class<?>[]{Connection.class},
+                                (cProxy, cMethod, cArgs) -> {
+                                    if ("prepareStatement".equals(cMethod.getName()) && cArgs.length > 0) {
+                                        String sql = String.valueOf(cArgs[0]);
+                                        boolean isCheckpointWrite = sql.contains("embedding_migration_state")
+                                                && (sql.contains("UPDATE") || sql.contains("INSERT"));
+                                        if (isCheckpointWrite) {
+                                            int n = checkpointUpdates.incrementAndGet();
+                                            if (n > failCheckpointAfterCalls.get() || (failAllCheckpointsAfterRunning.get() && n >= 2)) {
+                                                throw new SQLException("Simulated checkpoint write failure");
+                                            }
+                                        }
+                                    }
+                                    try {
+                                        return cMethod.invoke(realConn, cArgs);
+                                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                                        throw ite.getCause();
+                                    }
+                                }
+                        );
+                    }
+                    return null;
+                }
+        );
+
+        HttpServer mockOllama = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        mockOllama.createContext("/api/tags", exchange -> {
+            byte[] payload = "{\"models\":[{\"name\":\"nomic-embed-text:latest\"}]}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(payload);
+            }
+        });
+        mockOllama.createContext("/api/embeddings", exchange -> {
+            byte[] payload = ("{\"embedding\":" + jsonFloatArray(768, 0.81f) + "}").getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, payload.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(payload);
+            }
+        });
+        mockOllama.start();
+
+        try {
+            int port = mockOllama.getAddress().getPort();
+            EmbeddingService embedService = new EmbeddingService(
+                    "ollama", "http://127.0.0.1:" + port, "nomic-embed-text", 768, true,
+                    HttpClient.newHttpClient(), new com.fasterxml.jackson.databind.ObjectMapper()
+            );
+
+            // A) Thread interruption inside repository/batch throws wrapped InterruptedException -> saves PAUSED cleanly
+            DocumentRepository interruptingRepo = (DocumentRepository) Proxy.newProxyInstance(
+                    DocumentRepository.class.getClassLoader(),
+                    new Class<?>[]{DocumentRepository.class},
+                    (proxy, method, args) -> {
+                        if ("findPendingBackfillBatch".equals(method.getName())) {
+                            throw new RuntimeException("Wrapped interrupt during query", new InterruptedException("shutdown"));
+                        }
+                        try {
+                            return method.invoke(realRepo, args);
+                        } catch (java.lang.reflect.InvocationTargetException ite) {
+                            throw ite.getCause();
+                        }
+                    }
+            );
+            EmbeddingBackfillService intSvc = new EmbeddingBackfillService(interruptingRepo, embedService, baseDs);
+            EmbeddingBackfillService.BackfillStatus intRes = intSvc.runBackfill(2, true);
+            boolean interruptFlagWasPreserved = Thread.interrupted();
+            assertTrue(interruptFlagWasPreserved, "Caller thread interrupt flag must remain preserved on PAUSED recovery");
+            assertEquals("PAUSED", intRes.status());
+            assertEquals(3L, intRes.remainingPendingCount());
+
+            // B) Checkpoint write fails transiently right after RUNNING -> recovery checkpoint persists BLOCKED (never stays RUNNING)
+            checkpointUpdates.set(0);
+            failCheckpointAfterCalls.set(1); // Allow 1st checkpoint (RUNNING), fail 2nd (completed), allow 3rd (recovery BLOCKED -> wait let only call 2 fail)
+            DataSource singleCheckpointFailDs = (DataSource) Proxy.newProxyInstance(
+                    DataSource.class.getClassLoader(),
+                    new Class<?>[]{DataSource.class},
+                    (proxy, method, args) -> {
+                        if ("getConnection".equals(method.getName())) {
+                            Connection realConn = baseDs.getConnection();
+                            return Proxy.newProxyInstance(
+                                    Connection.class.getClassLoader(),
+                                    new Class<?>[]{Connection.class},
+                                    (cProxy, cMethod, cArgs) -> {
+                                        if ("prepareStatement".equals(cMethod.getName()) && cArgs.length > 0) {
+                                            String sql = String.valueOf(cArgs[0]);
+                                            if (sql.contains("embedding_migration_state")
+                                                    && (sql.contains("UPDATE") || sql.contains("INSERT"))
+                                                    && checkpointUpdates.incrementAndGet() == 2) {
+                                                throw new SQLException("Simulated transient checkpoint failure");
+                                            }
+                                        }
+                                        try {
+                                            return cMethod.invoke(realConn, cArgs);
+                                        } catch (java.lang.reflect.InvocationTargetException ite) {
+                                            throw ite.getCause();
+                                        }
+                                    }
+                            );
+                        }
+                        return null;
+                    }
+            );
+            EmbeddingBackfillService transientCpSvc = new EmbeddingBackfillService(realRepo, embedService, singleCheckpointFailDs);
+            EmbeddingBackfillService.BackfillStatus transientCpRes = transientCpSvc.runBackfill(10, true);
+            assertEquals("BLOCKED", transientCpRes.status());
+            assertEquals("BLOCKED", transientCpSvc.getStatus().status());
+            assertEquals("doc-003", transientCpRes.lastProcessedId());
+
+            // C) Persistent checkpoint failure (recovery save ALSO fails) -> MUST NOT report RUNNING or COMPLETED
+            checkpointUpdates.set(0);
+            failCheckpointAfterCalls.set(Integer.MAX_VALUE);
+            failAllCheckpointsAfterRunning.set(true);
+            EmbeddingBackfillService persistentCpFailSvc = new EmbeddingBackfillService(realRepo, embedService, flakyCheckpointDs);
+            EmbeddingBackfillService.BackfillStatus cpFailRes = persistentCpFailSvc.runBackfill(10, true);
+            assertEquals("BLOCKED", cpFailRes.status());
+            assertEquals("BLOCKED", persistentCpFailSvc.getStatus().status());
+            assertTrue(cpFailRes.lastError().contains("checkpoint persistence also failed"));
+        } finally {
+            Thread.interrupted();
+            mockOllama.stop(0);
+        }
+    }
+
     private static String classifyPrompt(String requestBody) {
         if (requestBody.contains("Privacy Spec")) return "doc-001";
         if (requestBody.contains("WireGuard Tunnel")) return "doc-002";

@@ -92,7 +92,8 @@ export const VpnModal: React.FC<VpnModalProps> = ({
     status.state === 'connecting' ||
     status.state === 'disconnecting' ||
     status.serviceRunning ||
-    status.serviceInstalled
+    status.serviceInstalled ||
+    ((status.mode === 'wireguard-vpn' || status.mode === 'openvpn-vpn') && status.state === 'error')
   );
   const isProxyActive = status.mode === 'http-proxy' || status.mode === 'https-proxy' || status.mode === 'socks5-proxy';
   // Displayed profile strictly matches the active connected tunnel when locked

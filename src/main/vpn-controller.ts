@@ -20,6 +20,7 @@ import { EventEmitter } from 'node:events';
 import crypto from 'node:crypto';
 import { execFile, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { verifyProxyProbeResponse } from './proxy-manager';
 import type {
@@ -113,6 +114,7 @@ export interface ExecCommandResult {
   code: number;
   stdout: string;
   stderr: string;
+  timedOut?: boolean;
 }
 
 export type ExecCommandFn = (
@@ -121,7 +123,34 @@ export type ExecCommandFn = (
   timeoutMs?: number
 ) => Promise<ExecCommandResult>;
 
-export type ConnectivityProbeFn = (timeoutMs?: number) => Promise<{ ok: boolean; detail?: string }>;
+export interface ConnectivityCheckResult {
+  ok: boolean;
+  detail?: string;
+  egressIp?: string;
+  tunnelRouted?: boolean;
+  interfaceName?: string;
+}
+
+export type ConnectivityProbeFn = (timeoutMs?: number) => Promise<ConnectivityCheckResult>;
+
+export interface OpenVpnRouteCheckContext {
+  openedDevice?: string;
+  pushedRouteObserved: boolean;
+  endpoint?: string;
+  preTunnelEgressIp?: string | null;
+}
+
+export interface OpenVpnRouteCheckResult {
+  routed: boolean;
+  interfaceName?: string;
+  gateway?: string;
+  detail?: string;
+}
+
+export type OpenVpnRouteProbeFn = (
+  context: OpenVpnRouteCheckContext
+) => Promise<OpenVpnRouteCheckResult>;
+
 export type SpawnProcessFn = (
   command: string,
   args: readonly string[],
@@ -133,6 +162,8 @@ export interface VpnControllerOptions {
   execCommand?: ExecCommandFn;
   spawnProcess?: SpawnProcessFn;
   connectivityChecker?: ConnectivityProbeFn;
+  openVpnRouteChecker?: OpenVpnRouteProbeFn;
+  baselineIpChecker?: (timeoutMs?: number) => Promise<string | null>;
   additionalSearchPaths?: string[];
   handshakeTimeoutMs?: number;
   serviceTimeoutMs?: number;
@@ -186,17 +217,17 @@ function defaultExecCommand(
         const out = typeof stdout === 'string' ? stdout : '';
         const errText = typeof stderr === 'string' ? stderr : '';
         if (!err) {
-          resolve({ code: 0, stdout: out, stderr: errText });
+          resolve({ code: 0, stdout: out, stderr: errText, timedOut: false });
           return;
         }
-        const numericCode =
-          typeof (err as NodeJS.ErrnoException & { code?: unknown }).code === 'number'
-            ? ((err as { code: number }).code)
-            : 1;
+        const errAny = err as NodeJS.ErrnoException & { code?: unknown; killed?: boolean; signal?: string };
+        const numericCode = typeof errAny.code === 'number' ? errAny.code : 1;
+        const timedOut = Boolean(errAny.killed || /timed?\s*out|etimedout/i.test(`${errText}\n${err.message || ''}`));
         resolve({
           code: numericCode,
           stdout: out,
           stderr: errText || err.message || 'Command failed',
+          timedOut,
         });
       });
     } catch (err) {
@@ -204,6 +235,7 @@ function defaultExecCommand(
         code: 1,
         stdout: '',
         stderr: err instanceof Error ? err.message : 'Failed to execute command',
+        timedOut: false,
       });
     }
   });
@@ -519,10 +551,13 @@ export class VpnController extends EventEmitter {
   private activeServiceBase: string | null = null;
   private message: string | undefined;
   private tunnelProcess: ChildProcess | null = null;
+  private readonly intentionallyStoppingProcesses = new WeakSet<ChildProcess>();
   private readonly managedSessions = new Set<Session>();
   private readonly profilesDir: string;
   private readonly execCommand: ExecCommandFn;
   private readonly connectivityChecker?: ConnectivityProbeFn;
+  private readonly openVpnRouteChecker?: OpenVpnRouteProbeFn;
+  private readonly baselineIpChecker?: (timeoutMs?: number) => Promise<string | null>;
   private readonly additionalSearchPaths: string[];
   private readonly handshakeTimeoutMs: number;
   private readonly serviceTimeoutMs: number;
@@ -552,6 +587,8 @@ export class VpnController extends EventEmitter {
     this.execCommand = options.execCommand || defaultExecCommand;
     this.spawnProcess = options.spawnProcess || spawn;
     this.connectivityChecker = options.connectivityChecker;
+    this.openVpnRouteChecker = options.openVpnRouteChecker;
+    this.baselineIpChecker = options.baselineIpChecker;
     this.additionalSearchPaths = options.additionalSearchPaths || [];
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 8000;
     this.serviceTimeoutMs = options.serviceTimeoutMs ?? 6000;
@@ -870,69 +907,127 @@ export class VpnController extends EventEmitter {
   }
 
   private async queryWindowsServiceState(serviceName: string): Promise<{
+    confirmedAbsent: boolean;
     installed: boolean;
     running: boolean;
     state: VpnServiceState;
     requiresElevation: boolean;
+    queryFailed: boolean;
+    errorDetail?: string;
   }> {
-    const res = await this.execCommand('sc.exe', ['query', serviceName], 3000);
-    const combined = `${res.stdout}\n${res.stderr}`;
+    let res: ExecCommandResult;
+    try {
+      res = await this.execCommand('sc.exe', ['query', serviceName], 3000);
+    } catch (err) {
+      const msg = redactSensitiveVpnText(err instanceof Error ? err.message : String(err)).trim();
+      return {
+        confirmedAbsent: false,
+        installed: false,
+        running: false,
+        state: 'error',
+        requiresElevation: isElevationErrorText(msg),
+        queryFailed: true,
+        errorDetail: msg || 'Windows SCM query threw an unexpected error.',
+      };
+    }
+
+    const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
+    const redacted = redactSensitiveVpnText(combined).trim();
     if (isElevationErrorText(combined)) {
       return {
+        confirmedAbsent: false,
         installed: false,
         running: false,
         state: 'error',
         requiresElevation: true,
+        queryFailed: true,
+        errorDetail: redacted || 'Administrator privileges are required to query Windows services.',
       };
     }
-    if (
-      combined.includes('1060') ||
-      combined.toLowerCase().includes('does not exist as an installed service')
-    ) {
+    if (res.timedOut || /\b(timed?\s*out|etimedout)\b/i.test(combined)) {
       return {
+        confirmedAbsent: false,
         installed: false,
         running: false,
-        state: 'not-installed',
+        state: 'error',
         requiresElevation: false,
+        queryFailed: true,
+        errorDetail: redacted || 'Windows SCM query timed out.',
       };
     }
     if (/\bSTATE\s*:\s*\d+\s+RUNNING\b/i.test(combined)) {
       return {
+        confirmedAbsent: false,
         installed: true,
         running: true,
         state: 'running',
         requiresElevation: false,
+        queryFailed: false,
       };
     }
     if (/\bSTATE\s*:\s*\d+\s+START_PENDING\b/i.test(combined)) {
       return {
+        confirmedAbsent: false,
         installed: true,
         running: false,
         state: 'starting',
         requiresElevation: false,
+        queryFailed: false,
       };
     }
     if (/\bSTATE\s*:\s*\d+\s+STOP_PENDING\b/i.test(combined)) {
       return {
+        confirmedAbsent: false,
         installed: true,
         running: false,
         state: 'stopping',
         requiresElevation: false,
+        queryFailed: false,
       };
     }
     if (/\bSTATE\s*:\s*\d+\s+STOPPED\b/i.test(combined)) {
       return {
+        confirmedAbsent: false,
         installed: true,
         running: false,
         state: 'stopped',
         requiresElevation: false,
+        queryFailed: false,
+      };
+    }
+    if (
+      res.code === 1060 ||
+      /\bFAILED\s+1060\b/i.test(combined) ||
+      /\b1060\b/.test(combined) ||
+      combined.toLowerCase().includes('does not exist as an installed service')
+    ) {
+      return {
+        confirmedAbsent: true,
+        installed: false,
+        running: false,
+        state: 'not-installed',
+        requiresElevation: false,
+        queryFailed: false,
+      };
+    }
+    if (res.code === 0 && /\bSERVICE_NAME\s*:/i.test(combined) && /\bSTATE\s*:/i.test(combined)) {
+      return {
+        confirmedAbsent: false,
+        installed: true,
+        running: false,
+        state: 'installed',
+        requiresElevation: false,
+        queryFailed: false,
       };
     }
     return {
-      installed: res.code === 0,
+      confirmedAbsent: false,
+      installed: false,
       running: false,
-      state: res.code === 0 ? 'installed' : 'error',
+      state: 'error',
       requiresElevation: false,
+      queryFailed: true,
+      errorDetail: redacted || `sc.exe query returned unexpected result (exit code ${res.code}).`,
     };
   }
 
@@ -999,13 +1094,17 @@ export class VpnController extends EventEmitter {
     };
   }
 
-  private async verifyOutboundTunnelConnectivity(timeoutMs = 5000): Promise<{
-    ok: boolean;
-    detail?: string;
-  }> {
+  private async verifyOutboundTunnelConnectivity(timeoutMs = 5000): Promise<ConnectivityCheckResult> {
     if (this.connectivityChecker) {
       try {
-        return await this.connectivityChecker(timeoutMs);
+        const res = await this.connectivityChecker(timeoutMs);
+        const extractedIp =
+          res.egressIp ||
+          (res.detail ? res.detail.match(/\b((?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]{3,})\b/)?.[1] : undefined);
+        return {
+          ...res,
+          egressIp: extractedIp,
+        };
       } catch (err) {
         return {
           ok: false,
@@ -1031,13 +1130,156 @@ export class VpnController extends EventEmitter {
       if (!check.ok) {
         return { ok: false, detail: check.reason || 'Outbound tunnel check failed' };
       }
-      return { ok: true, detail: `Tunnel egress IP ${check.ip}` };
+      return { ok: true, egressIp: check.ip, detail: `Tunnel egress IP ${check.ip}` };
     } catch (err) {
       return {
         ok: false,
         detail: err instanceof Error ? err.message : 'Outbound tunnel connectivity check failed',
       };
     }
+  }
+
+  private async captureBaselineEgressIp(timeoutMs = 1500): Promise<string | null> {
+    if (this.baselineIpChecker) {
+      try {
+        return await this.baselineIpChecker(timeoutMs);
+      } catch {
+        return null;
+      }
+    }
+    if (this.connectivityChecker) {
+      return null;
+    }
+    const activeSession = [...this.managedSessions][0];
+    if (!activeSession || typeof activeSession.fetch !== 'function') {
+      return null;
+    }
+    try {
+      const res = await activeSession.fetch('https://api.ipify.org?format=json', {
+        method: 'GET',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const check = await verifyProxyProbeResponse(res);
+      return check.ok && check.ip ? check.ip : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private parseAndValidateOpenVpnConfig(rawText: string): {
+    endpoint?: string;
+    remoteHost?: string;
+    devType: string;
+  } {
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_CONFIG_BYTES) {
+      throw new Error('OpenVPN configuration exceeds maximum allowed size (64 KB).');
+    }
+    if (rawText.includes('\0')) {
+      throw new Error('OpenVPN configuration contains invalid null bytes.');
+    }
+    const forbiddenDirectives = new Set([
+      'up',
+      'down',
+      'ipchange',
+      'route-up',
+      'route-pre-down',
+      'tls-verify',
+      'client-connect',
+      'client-disconnect',
+      'learn-address',
+      'auth-user-pass-verify',
+      'plugin',
+    ]);
+    let remoteHost: string | undefined;
+    let endpoint: string | undefined;
+    let devType = 'tun';
+    const lines = rawText.split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.replace(/[#;].*$/, '').trim();
+      if (!line) continue;
+      const parts = line.split(/\s+/);
+      const directive = parts[0].toLowerCase();
+      if (forbiddenDirectives.has(directive)) {
+        throw new Error(`OpenVPN directive '${parts[0]}' is blocked for security.`);
+      }
+      if (directive === 'script-security' && Number(parts[1]) > 1) {
+        throw new Error('OpenVPN script-security > 1 is blocked for security.');
+      }
+      if (directive === 'remote' && parts[1]) {
+        remoteHost = parts[1];
+        endpoint = parts[2] ? `${parts[1]}:${parts[2]}` : parts[1];
+      } else if (directive === 'dev' && parts[1]) {
+        devType = parts[1];
+      }
+    }
+    return { endpoint, remoteHost, devType };
+  }
+
+  private async verifyOpenVpnTunnelRoute(
+    context: OpenVpnRouteCheckContext
+  ): Promise<OpenVpnRouteCheckResult> {
+    if (this.openVpnRouteChecker) {
+      try {
+        return await this.openVpnRouteChecker(context);
+      } catch (err) {
+        return {
+          routed: false,
+          detail: err instanceof Error ? err.message : 'OpenVPN tunnel route probe threw',
+        };
+      }
+    }
+
+    const interfaces = os.networkInterfaces();
+    let matchedIfaceName: string | undefined;
+    for (const [ifName, addrs] of Object.entries(interfaces)) {
+      if (!addrs) continue;
+      const matchesOpened =
+        Boolean(context.openedDevice) &&
+        ifName.toLowerCase() === context.openedDevice!.toLowerCase();
+      const matchesTunPattern = /\b(tun\d*|tap\d*|utun\d*|wintun)\b|openvpn|tap-windows/i.test(ifName);
+      if (!matchesOpened && !matchesTunPattern) continue;
+
+      const hasUsableAddr = addrs.some(
+        (addr) => !addr.internal && !addr.address.startsWith('169.254.')
+      );
+      if (hasUsableAddr) {
+        matchedIfaceName = ifName;
+        break;
+      }
+    }
+
+    let routeConfirmed = false;
+    let routeGateway: string | undefined;
+    if (process.platform === 'win32') {
+      try {
+        const routeRes = await this.execCommand('route', ['print', '-4'], 3000);
+        if (routeRes.code === 0 && routeRes.stdout) {
+          const splitDefault0 = /^\s*0\.0\.0\.0\s+128\.0\.0\.0\s+(\S+)\s+(\S+)/m.exec(routeRes.stdout);
+          const splitDefault128 = /^\s*128\.0\.0\.0\s+128\.0\.0\.0\s+(\S+)\s+(\S+)/m.exec(routeRes.stdout);
+          if (splitDefault0 && splitDefault128) {
+            routeConfirmed = true;
+            routeGateway = splitDefault0[1];
+          }
+        }
+      } catch {
+        // route inspection failed; remain fail-closed unless interface+route confirmed
+      }
+    }
+
+    if (!matchedIfaceName && !routeConfirmed) {
+      return {
+        routed: false,
+        detail:
+          'OpenVPN initialized, but no active TUN/TAP interface or tunnel default route could be confirmed.',
+      };
+    }
+
+    return {
+      routed: true,
+      interfaceName: matchedIfaceName || context.openedDevice,
+      gateway: routeGateway,
+      detail: `Confirmed OpenVPN tunnel path (${matchedIfaceName || routeGateway || 'active route'})`,
+    };
   }
 
   private async uninstallWireGuardService(
@@ -1051,25 +1293,34 @@ export class VpnController extends EventEmitter {
     const errors: string[] = [];
     let elevationDetected = false;
 
+    const runCmd = async (file: string, args: string[]): Promise<ExecCommandResult> => {
+      try {
+        return await this.execCommand(file, args, this.stopTimeoutMs);
+      } catch (err) {
+        return {
+          code: 1,
+          stdout: '',
+          stderr: err instanceof Error ? err.message : String(err),
+          timedOut: false,
+        };
+      }
+    };
+
     if (wireguardBinary) {
-      const res = await this.execCommand(
-        wireguardBinary,
-        ['/uninstalltunnelservice', serviceBase],
-        this.stopTimeoutMs
-      );
+      const res = await runCmd(wireguardBinary, ['/uninstalltunnelservice', serviceBase]);
       const out = redactSensitiveVpnText(`${res.stdout}\n${res.stderr}`).trim();
       if (isElevationErrorText(out)) {
         elevationDetected = true;
         this.requiresElevation = true;
       }
-      if (res.code === 0) {
+      if (res.code === 0 && !res.timedOut) {
         return { commandSucceeded: true, requiresElevation: elevationDetected };
       }
       if (out) errors.push(out);
     }
 
     const serviceName = `WireGuardTunnel$${serviceBase}`;
-    const stopRes = await this.execCommand('sc.exe', ['stop', serviceName], this.stopTimeoutMs);
+    const stopRes = await runCmd('sc.exe', ['stop', serviceName]);
     const stopOut = redactSensitiveVpnText(`${stopRes.stdout}\n${stopRes.stderr}`).trim();
     if (isElevationErrorText(stopOut)) {
       elevationDetected = true;
@@ -1079,7 +1330,7 @@ export class VpnController extends EventEmitter {
       errors.push(stopOut);
     }
 
-    const delRes = await this.execCommand('sc.exe', ['delete', serviceName], this.stopTimeoutMs);
+    const delRes = await runCmd('sc.exe', ['delete', serviceName]);
     const delOut = redactSensitiveVpnText(`${delRes.stdout}\n${delRes.stderr}`).trim();
     if (isElevationErrorText(delOut)) {
       elevationDetected = true;
@@ -1098,68 +1349,75 @@ export class VpnController extends EventEmitter {
 
   private async terminateOpenVpnProcess(proc: ChildProcess): Promise<{
     exited: boolean;
+    timedOut?: boolean;
     errorDetail?: string;
   }> {
+    this.intentionallyStoppingProcesses.add(proc);
     if (proc.exitCode !== null || proc.signalCode !== null) {
       return { exited: true };
     }
 
-    const waitMs = Math.max(300, Math.min(this.stopTimeoutMs, 3000));
+    const waitMs = Math.max(80, Math.min(this.stopTimeoutMs, 3000));
+    const killGraceMs = Math.max(80, Math.min(250, waitMs));
     return new Promise((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let killTimer: ReturnType<typeof setTimeout> | undefined;
-      const done = (exited: boolean, errorDetail?: string) => {
+
+      const onExit = () => done(true);
+      const onError = (err: Error) => done(false, false, redactSensitiveVpnText(err.message));
+
+      const cleanupListeners = () => {
+        proc.removeListener('exit', onExit);
+        proc.removeListener('close', onExit);
+        proc.removeListener('error', onError);
+      };
+
+      const done = (exited: boolean, timedOut = false, errorDetail?: string) => {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
-        resolve({ exited, errorDetail });
+        cleanupListeners();
+        resolve({ exited, timedOut, errorDetail });
       };
-
-      const onExit = () => done(true);
-      const onError = (err: Error) => done(false, redactSensitiveVpnText(err.message));
 
       proc.once('exit', onExit);
       proc.once('close', onExit);
       proc.once('error', onError);
 
       timer = setTimeout(() => {
-        proc.removeListener('exit', onExit);
-        proc.removeListener('close', onExit);
-        proc.removeListener('error', onError);
         if (proc.exitCode !== null || proc.signalCode !== null) {
           done(true);
           return;
         }
         try {
-          proc.kill('SIGKILL');
-        } catch {
-          // ignore
+          const killedHard = proc.kill('SIGKILL');
+          if (!killedHard && proc.exitCode === null && proc.signalCode === null) {
+            done(false, false, 'OpenVPN process refused SIGKILL termination signal.');
+            return;
+          }
+        } catch (err) {
+          done(false, false, redactSensitiveVpnText(err instanceof Error ? err.message : String(err)));
+          return;
         }
         killTimer = setTimeout(() => {
           if (proc.exitCode !== null || proc.signalCode !== null) {
             done(true);
           } else {
-            done(false, 'OpenVPN process did not terminate within the stop timeout.');
+            done(false, true, 'OpenVPN process did not terminate within the stop timeout.');
           }
-        }, 100);
+        }, killGraceMs);
       }, waitMs);
 
       try {
         const signaled = proc.kill('SIGTERM');
         if (!signaled && proc.exitCode === null && proc.signalCode === null) {
-          proc.removeListener('exit', onExit);
-          proc.removeListener('close', onExit);
-          proc.removeListener('error', onError);
-          done(false, 'OpenVPN process refused termination signal.');
+          done(false, false, 'OpenVPN process refused termination signal.');
           return;
         }
       } catch (err) {
-        proc.removeListener('exit', onExit);
-        proc.removeListener('close', onExit);
-        proc.removeListener('error', onError);
-        done(false, redactSensitiveVpnText(err instanceof Error ? err.message : String(err)));
+        done(false, false, redactSensitiveVpnText(err instanceof Error ? err.message : String(err)));
         return;
       }
     });
@@ -1296,17 +1554,30 @@ export class VpnController extends EventEmitter {
 
     // Clear stale service instance with the same base if present
     const preStatus = await this.queryWindowsServiceState(serviceName);
-    if (preStatus.requiresElevation) {
+    if (preStatus.requiresElevation || preStatus.queryFailed || preStatus.state === 'error') {
       this.state = 'error';
       this.serviceState = 'error';
-      this.requiresElevation = true;
+      this.requiresElevation = preStatus.requiresElevation;
       this.activeConfig = null;
-      this.message = 'Administrator privileges (UAC elevation) are required to query or manage Windows WireGuard tunnel services.';
+      this.message = preStatus.requiresElevation
+        ? 'Administrator privileges (UAC elevation) are required to query or manage Windows WireGuard tunnel services.'
+        : `Unable to verify Windows WireGuard service state before connect (${preStatus.errorDetail || 'SCM query failed'}).`;
       this.emitStatus();
       return this.getStatus();
     }
     if (preStatus.installed) {
-      await this.uninstallWireGuardService(serviceBase, wgGuiBinary);
+      const preUninstall = await this.uninstallWireGuardService(serviceBase, wgGuiBinary);
+      const preVerify = await this.queryWindowsServiceState(serviceName);
+      if (!preVerify.confirmedAbsent) {
+        this.applyWireGuardCleanupState(
+          serviceBase,
+          preVerify,
+          `Existing WireGuard service ${serviceName} could not be removed before reconnecting${preUninstall.errorDetail ? ` (${preUninstall.errorDetail})` : ''}.`,
+          preUninstall.requiresElevation
+        );
+        this.emitStatus();
+        return this.getStatus();
+      }
     }
 
     // 3. Install and start WireGuard Windows tunnel service
@@ -1352,32 +1623,26 @@ export class VpnController extends EventEmitter {
     this.requiresElevation = svcStatus.requiresElevation;
 
     if (!svcStatus.running) {
-      await this.uninstallWireGuardService(serviceBase, wgGuiBinary);
+      const uninstallRes = await this.uninstallWireGuardService(serviceBase, wgGuiBinary);
       const cleanupCheck = await this.queryWindowsServiceState(serviceName);
-      this.activeServiceBase = cleanupCheck.installed ? serviceBase : null;
-      this.serviceInstalled = cleanupCheck.installed;
-      this.serviceRunning = cleanupCheck.running;
-      this.serviceState = cleanupCheck.installed ? cleanupCheck.state : 'not-installed';
-      if (!cleanupCheck.installed) this.activeConfig = null;
-      this.state = 'error';
-      this.message = svcStatus.requiresElevation
+      const baseMsg = svcStatus.requiresElevation
         ? `Administrator privileges required to query ${serviceName}.`
-        : `WireGuard service ${serviceName} failed to enter RUNNING state (state: ${svcStatus.state}).`;
+        : `WireGuard service ${serviceName} failed to enter RUNNING state (state: ${svcStatus.state}${svcStatus.errorDetail ? `, ${svcStatus.errorDetail}` : ''}).`;
+      this.applyWireGuardCleanupState(serviceBase, cleanupCheck, baseMsg, uninstallRes.requiresElevation);
       this.emitStatus();
       return this.getStatus();
     }
 
     // 5. Verify genuine peer handshake via `wg.exe show <serviceBase> dump`
     if (!wgCliBinary) {
-      await this.uninstallWireGuardService(serviceBase, wgGuiBinary);
+      const uninstallRes = await this.uninstallWireGuardService(serviceBase, wgGuiBinary);
       const cleanupCheck = await this.queryWindowsServiceState(serviceName);
-      this.activeServiceBase = cleanupCheck.installed ? serviceBase : null;
-      this.serviceInstalled = cleanupCheck.installed;
-      this.serviceRunning = cleanupCheck.running;
-      this.serviceState = cleanupCheck.installed ? cleanupCheck.state : 'not-installed';
-      if (!cleanupCheck.installed) this.activeConfig = null;
-      this.state = 'error';
-      this.message = `Tunnel service ${serviceName} started, but wg.exe was not found to verify WireGuard peer handshake.`;
+      this.applyWireGuardCleanupState(
+        serviceBase,
+        cleanupCheck,
+        `Tunnel service ${serviceName} started, but wg.exe was not found to verify WireGuard peer handshake.`,
+        uninstallRes.requiresElevation
+      );
       this.emitStatus();
       return this.getStatus();
     }
@@ -1401,17 +1666,12 @@ export class VpnController extends EventEmitter {
     if (!handshakeCheck.handshakeVerified) {
       this.verified = false;
       this.connectivityVerified = false;
-      this.state = 'error';
-      this.message = handshakeCheck.requiresElevation
+      const baseMsg = handshakeCheck.requiresElevation
         ? `Tunnel service ${serviceName} is running, but Administrator privileges are required for wg.exe handshake verification.`
         : `WireGuard service ${serviceName} is RUNNING, but peer handshake did not complete${handshakeCheck.errorDetail ? ` (${handshakeCheck.errorDetail})` : ''}. Tunnel was torn down.`;
-      await this.uninstallWireGuardService(serviceBase, wgGuiBinary);
+      const uninstallRes = await this.uninstallWireGuardService(serviceBase, wgGuiBinary);
       const cleanupCheck = await this.queryWindowsServiceState(serviceName);
-      this.activeServiceBase = cleanupCheck.installed ? serviceBase : null;
-      this.serviceInstalled = cleanupCheck.installed;
-      this.serviceRunning = cleanupCheck.running;
-      this.serviceState = cleanupCheck.installed ? cleanupCheck.state : 'not-installed';
-      if (!cleanupCheck.installed) this.activeConfig = null;
+      this.applyWireGuardCleanupState(serviceBase, cleanupCheck, baseMsg, uninstallRes.requiresElevation);
       this.emitStatus();
       return this.getStatus();
     }
@@ -1421,16 +1681,15 @@ export class VpnController extends EventEmitter {
     this.connectivityVerified = connResult.ok;
 
     if (!connResult.ok) {
-      await this.uninstallWireGuardService(serviceBase, wgGuiBinary);
-      const cleanupCheck = await this.queryWindowsServiceState(serviceName);
-      this.activeServiceBase = cleanupCheck.installed ? serviceBase : null;
-      this.serviceInstalled = cleanupCheck.installed;
-      this.serviceRunning = cleanupCheck.running;
-      this.serviceState = cleanupCheck.installed ? cleanupCheck.state : 'not-installed';
-      if (!cleanupCheck.installed) this.activeConfig = null;
       this.verified = false;
-      this.state = 'error';
-      this.message = `WireGuard peer handshake succeeded, but outbound connectivity check failed (${connResult.detail || 'unreachable'}). Tunnel service uninstalled.`;
+      const uninstallRes = await this.uninstallWireGuardService(serviceBase, wgGuiBinary);
+      const cleanupCheck = await this.queryWindowsServiceState(serviceName);
+      this.applyWireGuardCleanupState(
+        serviceBase,
+        cleanupCheck,
+        `WireGuard peer handshake succeeded, but outbound connectivity check failed (${connResult.detail || 'unreachable'}).`,
+        uninstallRes.requiresElevation
+      );
       this.emitStatus();
       return this.getStatus();
     }
@@ -1445,84 +1704,316 @@ export class VpnController extends EventEmitter {
     return this.getStatus();
   }
 
+  private applyWireGuardCleanupState(
+    serviceBase: string,
+    cleanupCheck: {
+      confirmedAbsent: boolean;
+      installed: boolean;
+      running: boolean;
+      state: VpnServiceState;
+      requiresElevation: boolean;
+      queryFailed: boolean;
+      errorDetail?: string;
+    },
+    baseMessage: string,
+    uninstallRequiresElevation: boolean
+  ): void {
+    const needsElevation = cleanupCheck.requiresElevation || uninstallRequiresElevation;
+    this.requiresElevation = this.requiresElevation || needsElevation;
+    this.verified = false;
+    this.state = 'error';
+
+    if (cleanupCheck.confirmedAbsent && !needsElevation) {
+      this.activeServiceBase = null;
+      this.activeConfig = null;
+      this.serviceInstalled = false;
+      this.serviceRunning = false;
+      this.serviceState = 'not-installed';
+      this.message = baseMessage;
+      return;
+    }
+
+    this.activeServiceBase = serviceBase;
+    this.serviceInstalled = true;
+    this.serviceRunning = cleanupCheck.running;
+    this.serviceState = cleanupCheck.running
+      ? 'running'
+      : cleanupCheck.state === 'stopping'
+      ? 'stopping'
+      : cleanupCheck.installed
+      ? cleanupCheck.state
+      : 'error';
+    const cleanupDetail = needsElevation
+      ? 'Administrator elevation required to verify/remove residual service.'
+      : cleanupCheck.errorDetail || `Residual service state: ${this.serviceState}.`;
+    this.message = `${baseMessage} Cleanup unverified (${cleanupDetail})`;
+  }
+
+  private async cleanupFailedOpenVpnStart(
+    child: ChildProcess,
+    failureReason: string,
+    handshakeCompleted: boolean
+  ): Promise<NetworkPrivacyStatus> {
+    this.verified = false;
+    this.connectivityVerified = false;
+    this.handshakeVerified = handshakeCompleted;
+
+    const term = await this.terminateOpenVpnProcess(child);
+    if (!term.exited) {
+      this.mode = 'vpn';
+      this.tunnelProcess = child;
+      this.state = 'error';
+      this.serviceInstalled = false;
+      this.serviceRunning = true;
+      this.serviceState = term.timedOut ? 'stopping' : 'running';
+      this.message = `${failureReason} Process termination failed (${term.errorDetail || 'OpenVPN process may still be active'}); retry disconnect before switching modes.`;
+      this.emitStatus();
+      return this.getStatus();
+    }
+
+    this.tunnelProcess = null;
+    this.activeConfig = null;
+    this.serviceRunning = false;
+    this.serviceInstalled = false;
+    this.serviceState = 'not-installed';
+    this.state = 'error';
+    this.message = failureReason;
+    this.emitStatus();
+    return this.getStatus();
+  }
+
+  private attachOpenVpnRuntimeExitHandler(child: ChildProcess): void {
+    const onUnexpectedExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (this.intentionallyStoppingProcesses.has(child) || this.tunnelProcess !== child) {
+        return;
+      }
+      this.tunnelProcess = null;
+      this.serviceRunning = false;
+      this.serviceInstalled = false;
+      this.serviceState = 'not-installed';
+      this.verified = false;
+      this.handshakeVerified = false;
+      this.connectivityVerified = false;
+      this.state = 'error';
+      this.message = `OpenVPN process terminated unexpectedly (${signal ? `signal ${signal}` : `exit code ${code ?? 'unknown'}`}).`;
+      this.emitStatus();
+    };
+    child.once('exit', onUnexpectedExit);
+  }
+
   private async connectOpenVpnProcess(
     binaryPath: string,
     configPath: string,
     locationName: string,
     endpoint?: string
   ): Promise<NetworkPrivacyStatus> {
+    let child: ChildProcess | null = null;
     try {
-      const child = this.spawnProcess(binaryPath, ['--config', configPath], {
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      this.tunnelProcess = child;
-
-      const readiness = await new Promise<{ connected: boolean; error?: string }>((resolve) => {
-        let settled = false;
-        const timer = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            resolve({ connected: false, error: 'OpenVPN initialization timed out.' });
-          }
-        }, this.handshakeTimeoutMs);
-
-        const finish = (connected: boolean, error?: string) => {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            resolve({ connected, error });
-          }
-        };
-
-        child.once('error', (err) => finish(false, redactSensitiveVpnText(err.message)));
-        child.once('exit', (code) => finish(false, `OpenVPN exited with code ${code ?? 'unknown'}`));
-        const onData = (buf: Buffer) => {
-          const text = buf.toString();
-          if (text.includes('Initialization Sequence Completed')) finish(true);
-          else if (text.includes('AUTH_FAILED') || text.includes('TLS Error')) {
-            finish(false, redactSensitiveVpnText(text.trim().slice(0, 140)));
-          }
-        };
-        child.stdout?.on('data', onData);
-        child.stderr?.on('data', onData);
-      });
-
-      if (!readiness.connected) {
-        try {
-          child.kill();
-        } catch {
-          // ignore
-        }
-        this.tunnelProcess = null;
-        this.state = 'error';
-        this.serviceState = 'not-installed';
-        this.verified = false;
-        this.message = readiness.error || 'OpenVPN verification failed.';
-        this.emitStatus();
-        return this.getStatus();
-      }
+      const rawOvpn = fs.readFileSync(configPath, 'utf8');
+      const parsedOvpn = this.parseAndValidateOpenVpnConfig(rawOvpn);
+      const resolvedEndpoint = endpoint || parsedOvpn.endpoint || path.basename(configPath);
 
       this.activeConfig = {
         protocol: 'openvpn',
         configPath,
-        interfaceName: 'openvpn-tun0',
-        endpoint: endpoint || path.basename(configPath),
+        interfaceName: `openvpn-${parsedOvpn.devType}`,
+        endpoint: resolvedEndpoint,
         location: locationName,
       };
+
+      await Promise.all(
+        [...this.managedSessions].map(async (s) => {
+          await s.setProxy({ proxyRules: '' });
+          await s.clearHostResolverCache();
+        })
+      );
+
+      const preTunnelEgressIp = await this.captureBaselineEgressIp(1500);
+
+      child = this.spawnProcess(binaryPath, ['--config', configPath], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      this.tunnelProcess = child;
+      this.serviceState = 'starting';
+      this.message = `Starting OpenVPN tunnel (${resolvedEndpoint})...`;
+      this.emitStatus();
+
+      let openedDevice: string | undefined;
+      let pushedRouteObserved = false;
+
+      const readiness = await new Promise<{ connected: boolean; error?: string }>((resolve) => {
+        let settled = false;
+        const activeChild = child!;
+
+        const timer = setTimeout(() => {
+          finish(false, 'OpenVPN initialization timed out.');
+        }, this.handshakeTimeoutMs);
+
+        const finish = (connected: boolean, error?: string) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          activeChild.removeListener('error', onError);
+          activeChild.removeListener('exit', onExit);
+          activeChild.stdout?.removeListener('data', onData);
+          activeChild.stderr?.removeListener('data', onData);
+          resolve({ connected, error });
+        };
+
+        const onError = (err: Error) => {
+          finish(false, redactSensitiveVpnText(err.message));
+        };
+        const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+          finish(
+            false,
+            `OpenVPN exited before initialization completed (${signal ? `signal ${signal}` : `code ${code ?? 'unknown'}`}).`
+          );
+        };
+        const onData = (buf: Buffer) => {
+          const text = buf.toString();
+          const devMatch =
+            /TUN\/TAP device\s+([^\s]+)\s+opened/i.exec(text) ||
+            /Opened\s+(utun\d+|tun\d+|tap\d+)/i.exec(text);
+          if (devMatch?.[1]) {
+            openedDevice = devMatch[1];
+          }
+          if (/PUSH:\s*Received control message|ROUTE_GATEWAY|redirect-gateway|\bifconfig\b/i.test(text)) {
+            pushedRouteObserved = true;
+          }
+          if (/\bAUTH_FAILED\b|authentication failed|Auth username/i.test(text)) {
+            finish(false, redactSensitiveVpnText(text.trim().slice(0, 160)));
+            return;
+          }
+          if (/TLS Error|TLS handshake failed|TLS key negotiation failed|VERIFY ERROR|SSL alert/i.test(text)) {
+            finish(false, redactSensitiveVpnText(text.trim().slice(0, 160)));
+            return;
+          }
+          if (text.includes('Initialization Sequence Completed')) {
+            finish(true);
+          }
+        };
+
+        activeChild.once('error', onError);
+        activeChild.once('exit', onExit);
+        activeChild.stdout?.on('data', onData);
+        activeChild.stderr?.on('data', onData);
+      });
+
+      if (!readiness.connected) {
+        return this.cleanupFailedOpenVpnStart(
+          child,
+          readiness.error || 'OpenVPN initialization failed.',
+          false
+        );
+      }
+
+      if (child.exitCode !== null || child.signalCode !== null) {
+        return this.cleanupFailedOpenVpnStart(
+          child,
+          `OpenVPN exited immediately after initialization (code ${child.exitCode ?? child.signalCode}).`,
+          false
+        );
+      }
+
+      this.handshakeVerified = true;
+      this.connectivityVerified = false;
+      this.verified = false;
+      this.serviceRunning = true;
+      this.serviceState = 'starting';
+      if (openedDevice && this.activeConfig) {
+        this.activeConfig.interfaceName = openedDevice;
+      }
+      this.message = 'OpenVPN initialization milestone completed; verifying tunnel route and outbound connectivity...';
+      this.emitStatus();
+
+      const routeCheck = await this.verifyOpenVpnTunnelRoute({
+        openedDevice,
+        pushedRouteObserved,
+        endpoint: resolvedEndpoint,
+        preTunnelEgressIp,
+      });
+      if (!routeCheck.routed) {
+        return this.cleanupFailedOpenVpnStart(
+          child,
+          routeCheck.detail || 'OpenVPN started, but traffic is not confirmed routed through the tunnel.',
+          true
+        );
+      }
+
+      if (child.exitCode !== null || child.signalCode !== null) {
+        return this.cleanupFailedOpenVpnStart(
+          child,
+          `OpenVPN process exited during route verification (code ${child.exitCode ?? child.signalCode}).`,
+          true
+        );
+      }
+
+      const connResult = await this.verifyOutboundTunnelConnectivity(5000);
+      if (child.exitCode !== null || child.signalCode !== null) {
+        return this.cleanupFailedOpenVpnStart(
+          child,
+          'OpenVPN process exited during outbound connectivity verification.',
+          true
+        );
+      }
+
+      if (!connResult.ok) {
+        return this.cleanupFailedOpenVpnStart(
+          child,
+          `OpenVPN initialized, but outbound tunnel connectivity check failed (${connResult.detail || 'unreachable'}).`,
+          true
+        );
+      }
+
+      if (connResult.tunnelRouted === false) {
+        return this.cleanupFailedOpenVpnStart(
+          child,
+          connResult.detail || 'Outbound connectivity probe succeeded, but traffic bypassed the OpenVPN tunnel.',
+          true
+        );
+      }
+
+      if (
+        preTunnelEgressIp &&
+        connResult.egressIp &&
+        connResult.egressIp === preTunnelEgressIp &&
+        parsedOvpn.remoteHost !== connResult.egressIp
+      ) {
+        return this.cleanupFailedOpenVpnStart(
+          child,
+          `OpenVPN initialized, but outbound IP (${connResult.egressIp}) matches direct pre-VPN egress IP rather than tunnel egress.`,
+          true
+        );
+      }
+
+      if (routeCheck.interfaceName && this.activeConfig) {
+        this.activeConfig.interfaceName = routeCheck.interfaceName;
+      }
+
+      this.attachOpenVpnRuntimeExitHandler(child);
       this.serviceState = 'running';
       this.serviceRunning = true;
       this.handshakeVerified = true;
       this.connectivityVerified = true;
       this.verified = true;
       this.state = 'connected';
-      this.message = undefined;
+      this.message = `OpenVPN tunnel connected and verified (${connResult.detail || routeCheck.detail || 'tunnel route + egress OK'}).`;
       this.emitStatus();
       return this.getStatus();
     } catch (err) {
+      const msg = redactSensitiveVpnText(err instanceof Error ? err.message : 'OpenVPN startup failed');
+      if (child) {
+        return this.cleanupFailedOpenVpnStart(child, msg, false);
+      }
+      this.activeConfig = null;
       this.state = 'error';
+      this.serviceState = 'not-installed';
+      this.serviceRunning = false;
+      this.handshakeVerified = false;
+      this.connectivityVerified = false;
       this.verified = false;
-      this.message = redactSensitiveVpnText(err instanceof Error ? err.message : 'OpenVPN startup failed');
+      this.message = msg;
       this.emitStatus();
       return this.getStatus();
     }
@@ -1564,7 +2055,7 @@ export class VpnController extends EventEmitter {
         this.connectivityVerified = false;
         this.serviceInstalled = false;
         this.serviceRunning = true;
-        this.serviceState = 'running';
+        this.serviceState = procResult.timedOut ? 'stopping' : 'running';
         this.message = procResult.errorDetail || 'OpenVPN process could not be terminated; tunnel may still be running.';
         this.emitStatus();
         return this.getStatus();
@@ -1584,6 +2075,8 @@ export class VpnController extends EventEmitter {
       const settleDeadline = Date.now() + Math.min(this.stopTimeoutMs, 1200);
       while (
         !postCheck.requiresElevation &&
+        !postCheck.confirmedAbsent &&
+        !postCheck.queryFailed &&
         (postCheck.state === 'stopping' || (uninstallRes.commandSucceeded && postCheck.installed)) &&
         Date.now() < settleDeadline
       ) {
@@ -1609,14 +2102,20 @@ export class VpnController extends EventEmitter {
         return this.getStatus();
       }
 
-      if (postCheck.running || postCheck.state === 'stopping' || postCheck.installed) {
+      if (!postCheck.confirmedAbsent || postCheck.running || postCheck.state === 'stopping' || postCheck.installed) {
         this.mode = 'vpn';
         this.verified = false;
         this.handshakeVerified = false;
         this.connectivityVerified = false;
         this.serviceInstalled = true;
         this.serviceRunning = postCheck.running;
-        this.serviceState = postCheck.state === 'stopping' ? 'stopping' : (postCheck.running ? 'running' : postCheck.state);
+        this.serviceState = postCheck.state === 'stopping'
+          ? 'stopping'
+          : postCheck.running
+          ? 'running'
+          : postCheck.installed
+          ? postCheck.state
+          : 'error';
         this.activeServiceBase = serviceToRemove;
         this.state = postCheck.state === 'stopping' ? 'disconnecting' : 'error';
 
@@ -1624,6 +2123,9 @@ export class VpnController extends EventEmitter {
           this.message = `WireGuard service ${serviceName} is STILL RUNNING after uninstall attempt${uninstallRes.errorDetail ? ` (${uninstallRes.errorDetail})` : ''}. Direct mode withheld.`;
         } else if (postCheck.state === 'stopping') {
           this.message = `WireGuard service ${serviceName} is still stopping in Windows SCM. Direct mode withheld until stopped.`;
+        } else if (postCheck.queryFailed || postCheck.state === 'error') {
+          const detailParts = [postCheck.errorDetail, uninstallRes.errorDetail].filter(Boolean).join('; ');
+          this.message = `Unable to confirm WireGuard service ${serviceName} was removed (${detailParts || 'Windows SCM query failed'}). Direct mode withheld until verified.`;
         } else {
           this.message = `WireGuard service ${serviceName} could not be uninstalled (state: ${postCheck.state})${uninstallRes.errorDetail ? ` (${uninstallRes.errorDetail})` : ''}.`;
         }
